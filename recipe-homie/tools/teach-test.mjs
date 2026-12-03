@@ -5,14 +5,17 @@
  *   1. 教学卡：技法词命中（焯水/炸/勾芡）、反问轮换、没命中回退通用；
  *   2. 补救：咸/糊/没熟/太油 各给一句可执行建议；
  *   3. 课程状态：开课 → next → 最后一步 done → note → finish 落历史；quick 只取前 4 步；
- *   4. 桌宠桥：dsh-pet 契约（锁→气泡→动画→释放、origin 推导、右键菜单）、dafeiyu 的 /play、关掉全静默。
+ *   4. 桌宠桥：dsh-pet 契约（锁→气泡→动画→释放、origin 推导、右键菜单）、dafeiyu 的 /play、关掉全静默；
+ *   5. 桌宠 auto 模式：三态开关、配置解析（模式默认 + 显式键优先）、探测门、/state 形状校验、
+ *      负缓存退避、petId 回退、unknown-pet 作废重探。
  *
  * 跑法：node tools/teach-test.mjs
  */
 import assert from "node:assert/strict";
 import { existsSync, unlinkSync, readFileSync } from "node:fs";
 import { coachForStep, rescueFor, startLesson, advanceLesson, currentLesson, noteLesson, finishLesson } from "../src/teach.ts";
-import { createPetBridge, readPetConfigFile } from "../src/pet.ts";
+import { petModeOf, resolvePetConfig, createPetGate, createPetBridge, readPetConfigFile } from "../src/pet.ts";
+import { GREET_LINE } from "../src/pet-chat.ts";
 import { writeFileSync } from "node:fs";
 
 const results = [];
@@ -238,6 +241,8 @@ const pet = async () => {
       return json({ ok: true });
     };
     const ghost = createPetBridge({ enabled: true, kind: "dshpet", baseUrl: "http://127.0.0.1:51000/dsh-pet-7340", timeoutMs: 500 });
+    // pollMenu 现在只轮询注册过的标签（没标签不占服务端 waiter），所以先注册再开轮询。
+    assert.equal(await ghost.registerMenu(["学做菜"]), true);
     const ghostSeen = [];
     stop = ghost.pollMenu((label) => ghostSeen.push(label));
     await sleep(150);
@@ -252,6 +257,7 @@ const pet = async () => {
       return json({ ok: true });
     };
     const idle = createPetBridge({ enabled: true, kind: "dshpet", baseUrl: "http://127.0.0.1:51000/dsh-pet-7340", timeoutMs: 500 });
+    assert.equal(await idle.registerMenu(["学做菜"]), true);
     const idleSeen = [];
     stop = idle.pollMenu((label) => idleSeen.push(label));
     await sleep(150);
@@ -301,6 +307,8 @@ const pet = async () => {
       return json({ ok: true });
     };
     const slow = createPetBridge({ enabled: true, kind: "dshpet", baseUrl: "http://127.0.0.1:51000/dsh-pet-7340", timeoutMs: 500 });
+    assert.equal(await slow.registerMenu(["学做菜"]), true);
+    calls.length = 0; // 注册请求不计入下面的 calls[0] 断言
     const slowSeen = [];
     stop = slow.pollMenu((label) => slowSeen.push(label));
     await sleep(2600);
@@ -316,8 +324,208 @@ const pet = async () => {
   }
 };
 
+// ───────── 桌宠 auto 模式：三态开关 / 配置解析 / 探测门 / 负缓存 ─────────
+const petAutoResults = [];
+/** 每个用例一条：cond 为真记 PASS，否则 FAIL。 */
+const ok = (label, cond) => {
+  petAutoResults.push({ ok: cond === true, label, ...(cond === true ? {} : { detail: "断言失败" }) });
+};
+/** 极简 Response 桩：`{ ok, status, json }`；请求 URL 记进 calls，未命中路由回 `{ok:true}`。 */
+const stubFetch = (routes) => async (url, init) => {
+  const href = String(url);
+  calls.push({ url: href, method: init?.method ?? "GET" });
+  const hit = routes.find(([part]) => href.includes(part));
+  return hit ? hit[1] : { ok: true, status: 200, json: async () => ({ ok: true }) };
+};
+const autoBridge = (logger, petId = "main") => {
+  const b = createPetBridge({ kind: "auto", petId, surface: "any" }, logger, () => true);
+  b.setOrigin("http://127.0.0.1:51234");
+  return b;
+};
+
+const petAuto = async () => {
+  globalThis.fetch = stubFetch([]);
+  try {
+    // 1) 三态开关：false 关 / true 开 / 其余（含不写）= auto
+    calls.length = 0;
+    ok("petModeOf：false→off，true→on，其余→auto",
+      petModeOf(false) === "off" && petModeOf(true) === "on"
+      && petModeOf(undefined) === "auto" && petModeOf(null) === "auto"
+      && petModeOf("yes") === "auto" && petModeOf(0) === "auto");
+
+    // 2) auto 模式默认：只开「跟一句」+「碎碎念」+上线问候，菜单/聊天框默认关
+    calls.length = 0;
+    const autoCfg = resolvePetConfig({}, "auto");
+    ok("resolvePetConfig：auto 默认只开跟一句+碎碎念",
+      autoCfg.menuLabel === "" && autoCfg.chat === false && autoCfg.react === true
+      && autoCfg.nudgeMinutes === 45 && autoCfg.greet === true && autoCfg.kind === "auto"
+      && autoCfg.petId === "main" && autoCfg.surface === "any" && autoCfg.timeoutMs === 1200
+      && autoCfg.speak === true && typeof GREET_LINE === "string" && GREET_LINE.length > 0);
+
+    // 3) on 模式 = 全功能（今天的默认）；显式写的键永远赢过模式默认（写 "" 也算写）
+    calls.length = 0;
+    ok("resolvePetConfig：on 全功能，显式键优先",
+      resolvePetConfig({}, "on").menuLabel === "学做菜" && resolvePetConfig({}, "on").chat === true
+      && resolvePetConfig({ menuLabel: "" }, "on").menuLabel === ""
+      && resolvePetConfig({ nudgeMinutes: 0 }, "auto").nudgeMinutes === 0
+      && resolvePetConfig({ chat: false }, "on").chat === false
+      && resolvePetConfig({ petId: "mimi" }, "auto").petId === "mimi");
+
+    // 4) 探测闸门：dsh-pet 服务在 / loader 条目已加载 / 什么都没有 / dafeiyu 意图
+    calls.length = 0;
+    const entry = { options: { id: "dsh-pet", name: "dsh-pet" }, fiber: { state: 2 } };
+    const gateLoader = createPetGate((n) => (n === "loader" ? { entries: () => [entry] } : undefined), "auto");
+    const gateDisabled = createPetGate(
+      (n) => (n === "loader" ? { entries: () => [{ options: { id: "dsh-pet", name: "dsh-pet", disabled: true }, fiber: { state: 2 } }] } : undefined),
+      "auto",
+    );
+    // cordis 的 entries 里可能混着 `[callback, runtime]` 这种数组元素，不能当成条目对象
+    const gateMixed = createPetGate(
+      (n) => (n === "loader" ? { entries: () => [entry, ["cb", "runtime"]] } : undefined),
+      "auto",
+    );
+    let mixedThrew = false;
+    try { gateMixed.loader(); gateMixed.petEntry(); } catch { mixedThrew = true; }
+    ok("createPetGate：服务 / loader 条目 / 都没有",
+      createPetGate((n) => (n === "petApi7340" ? {} : undefined), "auto").open() === true
+      && gateLoader.loader() === true && gateLoader.open() === true && gateLoader.petEntry()?.disabled === false
+      && gateDisabled.loader() === false
+      && createPetGate(undefined, "auto").open() === false
+      && createPetGate(undefined, "dafeiyu").open() === true
+      && mixedThrew === false);
+
+    // 5) 门关着（active=false）：全静默——零请求、零告警、探测台账不涨
+    calls.length = 0;
+    const warns5 = [];
+    const offGate = createPetBridge(
+      { kind: "auto", petId: "main", surface: "any" },
+      { warn: (m) => warns5.push(m) },
+      () => false,
+    );
+    offGate.setOrigin("http://127.0.0.1:51234");
+    ok("门关着：全静默、零请求、零告警",
+      (await offGate.probe()) === false
+      && (await offGate.say("note", "hi")) === false
+      && (await offGate.play("x")) === false
+      && (await offGate.registerMenu(["学做菜"])) === false
+      && typeof offGate.pollMenu(() => {}) === "function"
+      && calls.length === 0 && warns5.length === 0 && offGate.probeInfo.attempts === 0);
+
+    // 6) /state 回 200 HTML（宿主 SPA fallback）：只看状态码会误判成通了；失败进负缓存、只告警一次
+    calls.length = 0;
+    const warns6 = [];
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } }],
+    ]);
+    const htmlBridge = autoBridge({ warn: (m) => warns6.push(m) });
+    const htmlFirst = await htmlBridge.say("note", "hi");
+    const htmlSecond = await htmlBridge.say("note", "hi");
+    ok("/state 回 200 HTML：不算通、只告警一次、负缓存不重探",
+      htmlFirst === false && htmlBridge.driver === null && htmlBridge.alive === false
+      && htmlBridge.probeInfo.reason === "non-json" && htmlBridge.probeInfo.attempts === 1
+      && warns6.length === 1 && htmlSecond === false && calls.length === 1
+      && htmlBridge.probeInfo.nextAt > Date.now());
+
+    // 7) /state 是 JSON 但没有 pets 对象：也算不通（bad-shape）
+    calls.length = 0;
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => ({ ok: true }) }],
+    ]);
+    const badShape = autoBridge({ warn: () => {} });
+    const badShapeSay = await badShape.say("note", "hi");
+    ok("/state 回 {ok:true} 没 pets：bad-shape",
+      badShapeSay === false && badShape.driver === null && badShape.probeInfo.reason === "bad-shape");
+
+    // 8) pets 为空对象（渲染端还没上报）：算通；广播用配置的 petId，别乱猜
+    calls.length = 0;
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => ({ counter: 1, sections: {}, pets: {} }) }],
+      ["/broadcast", { ok: true, status: 200, json: async () => ({ ok: true }) }],
+    ]);
+    const emptyPets = autoBridge({ warn: () => {} });
+    const emptySay = await emptyPets.say("note", "hi");
+    const emptyUrl = calls.find((c) => c.url.includes("/broadcast"))?.url ?? "";
+    ok("/state pets 为空对象：算通，广播用配置的 main",
+      emptySay === true && emptyUrl.includes("pet=main&surface=any")
+      && JSON.stringify(emptyPets.probeInfo.petIds) === "[]"
+      && emptyPets.petIdResolved === "main" && emptyPets.driver === "dshpet");
+
+    // 9) 配置的 petId 不在 /state 列表里 → 回退第一只；在列表里 → 按配置用
+    calls.length = 0;
+    let petState = { counter: 1, sections: {}, pets: { fish: {} } };
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => petState }],
+      ["/broadcast", { ok: true, status: 200, json: async () => ({ ok: true }) }],
+    ]);
+    const ghostPet = autoBridge({ warn: () => {} }, "ghost");
+    const ghostSay = await ghostPet.say("note", "hi");
+    const ghostUrl = calls.find((c) => c.url.includes("/broadcast"))?.url ?? "";
+    calls.length = 0;
+    petState = { counter: 2, sections: {}, pets: { main: {}, fish: {} } };
+    const namedPet = autoBridge({ warn: () => {} }, "main");
+    const namedSay = await namedPet.say("note", "hi");
+    const namedUrl = calls.find((c) => c.url.includes("/broadcast"))?.url ?? "";
+    ok("配置的 petId 不在列表里：回退到第一只",
+      ghostSay === true && ghostUrl.includes("pet=fish") && ghostPet.petIdResolved === "fish"
+      && namedSay === true && namedUrl.includes("pet=main"));
+
+    // 10) 负缓存到期后要重新探（1s 起翻倍；+31s 一定过了 404 那一轮的 1s）
+    calls.length = 0;
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: false, status: 404, json: async () => ({}) }],
+    ]);
+    const backoff = autoBridge({ warn: () => {} });
+    const backoffFirst = await backoff.say("note", "hi");
+    const afterFirst = calls.length;
+    const realNow = Date.now;
+    Date.now = () => realNow() + 31_000;
+    let backoffSecond;
+    try {
+      backoffSecond = await backoff.say("note", "hi");
+    } finally {
+      Date.now = realNow;
+    }
+    ok("负缓存过期后重探",
+      backoffFirst === false && afterFirst === 1 && backoffSecond === false && calls.length === 2);
+
+    // 11) /menu/item 回 200 非 JSON：payload 解不出来就不算注册成功；没注册过的桥不轮询
+    calls.length = 0;
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => ({ counter: 1, sections: {}, pets: {} }) }],
+      ["/menu/item", { ok: true, status: 200, json: async () => { throw new Error("html"); } }],
+    ]);
+    const menuHtml = autoBridge({ warn: () => {} });
+    const menuRegister = await menuHtml.registerMenu(["学做菜"]);
+    const noLabel = autoBridge({ warn: () => {} });
+    const stopNoLabel = noLabel.pollMenu(() => {});
+    await sleep(50);
+    stopNoLabel();
+    const pollCalls = calls.filter((c) => c.url.includes("/menu/events")).length;
+    ok("/menu/item 回 200 非 JSON：注册不算成功；没标签不轮询", menuRegister === false && pollCalls === 0);
+
+    // 12) 广播回 unknown-pet（pet id 校验失败）：作废本次探测结论，5 秒后重新读 /state
+    calls.length = 0;
+    globalThis.fetch = stubFetch([
+      ["/state", { ok: true, status: 200, json: async () => ({ counter: 1, sections: {}, pets: { main: {} } }) }],
+      ["/broadcast", { ok: true, status: 200, json: async () => ({ ok: false, reason: "unknown-pet" }) }],
+    ]);
+    const unknownPet = autoBridge({ warn: () => {} }, "main");
+    const unknownSay = await unknownPet.say("note", "hi");
+    ok("广播回 unknown-pet：作废探测、5 秒后重探",
+      unknownSay === false && unknownPet.driver === null
+      && unknownPet.probeInfo.nextAt >= Date.now() + 4000);
+  } catch (error) {
+    petAutoResults.push({ ok: false, label: "桌宠 auto 模式", detail: String(error) });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+};
+
 await pet();
 results.push(...petResults);
+
+await petAuto();
+results.push(...petAutoResults);
 
 for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"}  ${r.label}${r.detail ? `  — ${r.detail}` : ""}`);
 const failed = results.filter((r) => !r.ok).length;

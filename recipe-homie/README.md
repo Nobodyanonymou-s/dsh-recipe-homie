@@ -217,7 +217,9 @@ profile.json                   用户画像：长期偏好 + 有窗口的周期�
 
 ## 桌宠联动（大肥鱼）
 
-让大肥鱼在教学的节点上开口 / 播动画，也能让它在右键菜单里多一条「学做菜」。**默认关闭**，在插件配置里开：
+让大肥鱼在教学的节点上开口 / 播动画。**0.12.0 起零配置**：同一个 DSH profile 里装了 `dsh-pet`（且处于启用状态），装上本插件、重启 DSH 就自动接通——不用写 `pet.json`、不用进插件页；没装 dsh-pet 的主机一个请求都不发、一声不吭。要关：`pet.enabled: false`。
+
+首次接通时桌宠会说一句上线问候（只说一次，标记落在 `<stateDir>/pet-greeted`），之后就是主会话里「跟一句」和定时「提一句菜」；右键菜单「学做菜」和桌宠聊天框接教学默认**不**开，见下面的「两级默认」。
 
 ### 推荐：`dsh-pet`（社区主力版，npm 包 `dsh-pet`）
 
@@ -229,7 +231,7 @@ pet:
   kind: "dshpet"          # auto = 先探 dsh-pet，再探 dsh-dafeiyu
   petId: "main"           # 多开时指定哪只
   surface: "any"          # web / desktop / both / any：跟着桌宠当前显示模式走
-  speak: true             # 气泡同时念出来
+  speak: true             # 气泡同时念出来（只在 surface 写死 web / desktop 时出声）
   menuLabel: "学做菜"     # 右键「更多」里的入口，空字符串 = 不注册
   chat: true              # 桌宠聊天框里的「教我做 X」接到教学引擎
   react: true             # 主会话里找菜/排计划/摇菜时，桌宠跟一句
@@ -241,18 +243,34 @@ pet:
     note: ""
 ```
 
+#### 两级默认（0.12.0）
+
+`pet.enabled` 是三态：**不写 = 自动**（探测到 dsh-pet 就开）、`true` = 强开全功能、`false` = 关。随模式变的只有下面这几个字段，你显式写的（插件配置或 `pet.json`）永远优先：
+
+| 字段 | 自动（默认） | `enabled: true` |
+|---|---|---|
+| `menuLabel` | `""` 不注册右键菜单 | `"学做菜"` |
+| `chat` | `false` 不挂聊天钩子 | `true` |
+| `react` | `true` 主会话里桌宠跟一句 | `true` |
+| `nudgeMinutes` | 45 | 45 |
+| `greet` | `true` 首次接通说一句上线问候 | 不问候（`greeted: "skipped"`） |
+| `kind` / `petId` / `surface` / `speak` / `timeoutMs` / `actions` | 两种模式相同 | 同左 |
+
+自动模式的「门」看两样：dsh-pet 在宿主上暴露的 `petApi7340` 服务，或 loader 里已加载且未禁用的 `dsh-pet` 条目——任一命中就开；两者都没有就全静默。
+
 - 基址不用填：插件从 `webServer` 的 origin 自动推出 `http://127.0.0.1:<port>/dsh-pet-7340`
 - **surface 必填**：实测 `broadcast` / `anim` 都要求 `surface`；`any` 跟随桌宠当前显示面（web 或 desktop），写死 `web` 而桌宠在 desktop 模式会被拒 `pet-not-displayed`
+- **`speak: true` 只在 `surface` 写死 `web` 或 `desktop` 时出声**；`any` / `both` 下只弹气泡不念（dsh-pet 只给 web/desktop 写 voiceTo）
 - 它的失败也是 **HTTP 200 + `{ok:false, reason}`**，桥必须解 JSON 看 `ok`，不能只看状态码
-- **不抢锁**：dsh-pet 的 `/lock` 是「这只桌宠正被占用」的冻结信号（渲染端会把宠物定住、挡住用户点它/聊天）。没锁时 `/broadcast` 直接放行；真被别人占着（用户正在对话、玩小游戏）只会回 `lock-required`，跳过这轮就行——教学提示不该为此把桌宠按死
+- **不抢锁**：dsh-pet 的 `/lock` 是「这只桌宠正被占用」的冻结信号（渲染端会把宠物定住、挡住用户点它/聊天），只有它的「吃白饭」小游戏或别的插件会去拿，用户聊天不拿。没锁时 `/broadcast` 直接放行；真被占着只会回 `lock-required`，跳过这轮就行——教学提示不该为此把桌宠按死
 - **右键菜单**：注册 `{owner:"recipe-homie", labels:["学做菜"], target:"both"}`，并自己长轮询 `GET /menu/events?owner=recipe-homie&wait=9000`（契约：`{ok:true, events:{"学做菜": petId|null}}`，`null` = 没被点；owner 没注册是 `{ok:false, reason:"unknown-owner"}`，**不是**点击）。有正在上的课就播当前这一步，没有就提示去对话里开课
 - **长轮询的超时必须大于服务端的 wait**（服务端 wait 上限 10s）：客户端提前掐断连接后，服务端那个 waiter 还挂着，之后到来的点击会被它吃掉、回给已经关掉的 socket——症状是「点了学做菜没反应」。所以轮询单独用 15s 超时，`timeoutMs`（默认 1.2s）只管普通请求
 - 菜单项只活在 dsh-pet 进程内存里：DSH / 桌宠重启后要重新注册。插件会自己补——启动时 `POST /menu/item` 失败就按 1s 起翻倍退避重试；轮询发现 `unknown-owner` 也会补一次
-- 完整契约见 dsh-pet 仓库的 `API.md` / `openapi.yaml`
+- 完整契约见 dsh-pet 仓库的 `API.md` / `openapi.yaml`（npm 包里不带这两份，去仓库看）
 
 ### 在桌宠聊天框里学做菜（0.11.0）
 
-dsh-pet 的聊天框本来就是它自己的闲聊；打开 `pet.chat` 后，**带教学意思的话会被转到本插件**，其余照旧交给它：
+dsh-pet 的聊天框本来就是它自己的闲聊；打开 `pet.chat` 后（自动模式默认**不**开——要开写 `pet.chat: true`，或 `enabled: true` 走全功能），**带教学意思的话会被转到本插件**，其余照旧交给它：
 
 | 你在桌宠聊天框里说 | 会发生什么 |
 |---|---|
@@ -265,44 +283,49 @@ dsh-pet 的聊天框本来就是它自己的闲聊；打开 `pet.chat` 后，**�
 
 > dsh-pet 只保留**一个**第三方 memory provider：如果别的插件也注册，后注册的生效（我们的钩子会在卸载时自行撤回）。
 
-### 主会话里的反应 + 碎碎念提菜
+### 首次问候 + 主会话里的反应 + 碎碎念提菜
 
+- `pet.greet`（自动模式默认开）：装好后第一次探到桌宠，说一句「菜谱台上线啦～想学做菜就在对话里说「教我做 X」，我一步一步念给你听～」；广播成功后在 `<stateDir>/pet-greeted` 落标记，之后不再说。想再看一次就删那个文件；`greet: false` 关掉
 - `pet.react`：主会话里找菜、取做法、排计划、摇菜、推荐、端菜上桌时，桌宠跟一句（「找到 3 道，先看『X』？」「3 天菜单排好了」），20 秒内最多一句，不影响任何工具结果。
 - `pet.nudgeMinutes`：每隔这么久，桌宠提一句库里的菜（「我想吃『清氽丸子』……」「你帮我尝尝嘛」这种桌宠口吻），**只回文字、不配图**；`0` = 关掉。
 
+这两样自动模式默认都开着。
+
 **dsh-pet 自己的配置文件不用动**：`~/.dsh/profiles/desktop/node_modules/dsh-pet/assets/config.jsonc`（默认）和 `~/.dsh/dsh-pet/main-config.jsonc`（用户覆盖）管的是宠物、人设、动画池、表情包；第三方菜单项**不在**里面，是靠上面的 HTTP 接口运行时注册的。`~/.dsh/dsh-pet/logs.txt` 是它的排障日志，`main-animation/`、`memes/` 是素材目录——都跟本插件无关。
 
-### 配置写在哪儿（0.10.3 起）
+### 配置写在哪儿
 
-两条入口，任选其一；**不需要在插件页里找**：
+**零配置（0.12.0 起）**：什么都不用写，`pet.enabled` 不写就是自动。要改行为再配，两条入口任选其一：
 
-1. **文件后门（推荐，最稳）**：在 `dataDir` 的**上一级**（也就是 `profile.json` 同目录）放 `pet.json`：
+1. **文件后门**：在 `dataDir` 的**上一级**（也就是 `profile.json` 同目录）放 `pet.json`，字段覆盖插件配置，读坏/不存在都退空对象，重启后生效。只想关掉：
 
    ```json
-   {
-     "enabled": true,
-     "kind": "dshpet",
-     "petId": "main",
-     "surface": "any",
-     "speak": true,
-     "menuLabel": "学做菜",
-     "chat": true,
-     "react": true,
-     "nudgeMinutes": 45
-   }
+   { "enabled": false }
    ```
 
-   文件里的字段覆盖插件配置，读坏/不存在都退空对象，重启后生效。
+   要全功能（右键菜单「学做菜」+ 聊天框接教学）：
+
+   ```json
+   { "enabled": true }
+   ```
+
+   自动模式但想多一条右键菜单：
+
+   ```json
+   { "menuLabel": "学做菜" }
+   ```
 
 2. **插件管理页**：DSH 设置 → 插件 → 找到 `dsh-recipe-homie` → 配置。如果这一行没有「配置」按钮（插件是手工挂进 profile 的，没有表单），就用上面第 1 条。
 
-**连不上怎么查**：浏览器/curl 打开 `GET /homie/api/pet`，会回配置来源、driver、alive、右键菜单是否注册成功、轮询计数、对话钩子状态。典型结果：
+**连不上怎么查**：浏览器/curl 打开 `GET /homie/api/pet`，先看 `mode` 和 `gate`：
 
-- `enabled:false` → 两层配置都没读到（`pet.json` 没放在 `dataDir` 上一级，或 JSON 坏了）；
-- `driver:null, alive:false` → 没找到 `/dsh-pet-7340` 或没探到桌宠；
-- `menu.registered:false` → 右键项还没注册上（刚启动会退避重试，过几秒再刷一次；一直 false 说明 `/menu/item` 被拒，教学冒泡仍可能可用）；
-- `chatHook.registered:false` → 桌宠聊天框的教学没接上（dsh-pet 没装/版本老没有 `memory.register`）；`chat.calls` 涨但 `chat.hits` 不涨 = 钩子通了、只是你说的话不像教学指令；
-- `stats.polls` 在涨但 `stats.clicks` 不动、点了菜单没反应 → 点击没送达（长轮询被提前掐断 / 渲染端没上报），看 `stats.lastError`；`stats.lastBroadcast.ok:false` 则看它的 `reason`（`surface` 不对 / 桌宠被占用 / 参数）。
+- `mode:"off"` → 显式关了（`enabled: false`）
+- `mode:"auto"`、`gate.service:false`、`gate.loader:false` → 这个 profile 里没有 dsh-pet（或被禁用）——不是故障，装上 dsh-pet 重启即通
+- `mode:"auto"`、`gate` 有一项 true、`enabled:true`，但 `probe.reason:"non-json"` → dsh-pet 装了、控制口没通（`/dsh-pet-7340/state` 回的不是它的 JSON：没激活 / 版本太老）；`probe.nextAt` 在未来 = 负缓存中，几秒后再刷
+- `menu:null`（自动模式）→ 正常，没配 `menuLabel`；配了却 `menu.registered:false` → 右键项还没注册上（刚启动会退避重试，过几秒再刷；一直 false 说明 `/menu/item` 被拒）
+- `chatHook:null`（自动模式）→ 正常，没开 `chat`；开了却 `registered:false` → dsh-pet 版本老、没有 `memory.register`；`chat.calls` 涨但 `chat.hits` 不涨 = 钩子通了、只是你说的话不像教学指令
+- `greeted:"failed"` → 问候的探测/广播没成（桌宠窗口没开？），删 `<stateDir>/pet-greeted` 可重来；`"skipped"` = on 模式或 `greet:false`
+- `stats.polls` 在涨但 `stats.clicks` 不动、点了菜单没反应 → 点击没送达（长轮询被提前掐断 / 渲染端没上报），看 `stats.lastError`；`stats.lastBroadcast.ok:false` 则看它的 `reason`（`surface` 不对 / 桌宠被占用 / 参数）
 
 
 ### 兼容：`dsh-dafeiyu-pet`（lilulj，独立桌宠）
@@ -326,6 +349,8 @@ pet:
 - 桌宠聊天框的教学只走 `petApi7340.memory.register` 的 `recall` 补丁：不改它的配置、不接管 `memory.json`、非教学话术一律返回 `undefined`
 - 主会话里的反应与碎碎念提菜都只发文字气泡（不带表情包），且 20s 节流 / 定时投喂，不影响任何工具结果
 - 教学节点 → 动作：开课 `start`、推进 `step`、反馈 `note`、收尾 `done`
+- 自动模式门没开 = 零请求、零告警、零重试；探测失败进负缓存（1s 起翻倍、封顶 30s），`/state` 必须是带 `pets` 对象的 JSON 才算通（宿主 SPA fallback 的 200 HTML 不算）
+- 菜单只在注册成功后才开始长轮询；`menuLabel: ""` = 不注册也不轮询
 
 ## 本地跑
 
@@ -339,6 +364,7 @@ node tools/test-client.mjs         # 客户端卡片（假 React + 假 ModuleLoa
 node tools/panel-smoke.mjs         # 面板宿主半：11 条路由 + 返回形状 + 错误路径
 node tools/teach-test.mjs          # 互动教学：教学卡 / 补救 / 课程状态 / 桌宠桥
 node tools/pet-chat-test.mjs       # 桌宠聊天框 → 教学：指令识别 / recall 补丁 / 没课不抢
+node tools/panel-inject-test.mjs  # 可选服务时序 + 桌宠自动门 / 首次问候（真 cordis）
 node tools/panel-dev-server.mjs    # 面板离线 API 服务（curl 用）
 node tools/acceptance.mjs          # 端到端断言
 node tools/nutrition-check.mjs     # 营养不变量闸门

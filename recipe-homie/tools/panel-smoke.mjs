@@ -121,6 +121,7 @@ check("pet 诊断路由：给出配置来源与连接状态", () => {
   const data = pet.payload.data;
   assert.equal(typeof data.enabled, "boolean");
   assert.ok("driver" in data && "alive" in data && "config" in data);
+  assert.ok("mode" in data && "gate" in data && "greeted" in data);
 });
 
 const plan = await call("/homie/api/plan", { method: "POST", body: { days: 1 } });

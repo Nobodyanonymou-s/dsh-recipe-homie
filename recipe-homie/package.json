@@ -1,6 +1,6 @@
 {
   "name": "dsh-recipe-homie",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "DSH 里的菜谱插件：正派菜谱检索、按人排菜单、采购清单、随机挑战 / Recipe plugin for DSH",
@@ -39,7 +39,7 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "check": "pnpm typecheck && pnpm build && pnpm smoke && pnpm test:contract && pnpm test:petchat && pnpm test:eval",
+    "check": "pnpm typecheck && pnpm build && pnpm smoke && pnpm test:contract && pnpm test:petchat && pnpm test:teach && pnpm test:inject && pnpm test:eval",
     "prepare": "tsdown",
     "prepack": "tsdown",
     "data:build": "node src/build.mjs",
@@ -64,7 +64,8 @@
     "demo": "node tools/plan-demo.mjs 3 4",
     "inspect": "node tools/inspect.mjs",
     "lexicon": "node tools/lexicon-report.mjs",
-    "test:petchat": "node tools/pet-chat-test.mjs"
+    "test:petchat": "node tools/pet-chat-test.mjs",
+    "test:inject": "node tools/panel-inject-test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "3.18.5"

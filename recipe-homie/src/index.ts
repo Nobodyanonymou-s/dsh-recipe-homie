@@ -25,8 +25,8 @@ import { CANON } from "./lexicon.ts";
 import { lookup } from "./ingredients.ts";
 import { registerPanelRoutes } from "./panel.ts";
 import { startLesson, advanceLesson, noteLesson, finishLesson, currentLesson, coachForStep, renderCoach, rescueFor } from "./teach.ts";
-import { createPetBridge, readPetConfigFile } from "./pet.ts";
-import { createPetChat, nudgeLine } from "./pet-chat.ts";
+import { createPetBridge, createPetGate, petModeOf, readPetConfigFile, resolvePetConfig } from "./pet.ts";
+import { createPetChat, nudgeLine, GREET_LINE } from "./pet-chat.ts";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -75,22 +75,26 @@ export const Config = await (async () => {
       dataDir: z.string().default(""),
       profileFile: z.string().default(""),
       limit: z.number().step(1).min(1).max(50).default(8),
-      // 桌宠联动：默认关。推荐 dsh-pet（/dsh-pet-7340），也兼容 dsh-dafeiyu-pet 的 /play。
+      // 桌宠联动：不写 = auto（同 profile 里有 dsh-pet 就开，零配置）；true = 强开全功能；false = 关。
+      // 行为键（menuLabel/chat/react/nudgeMinutes/greet）故意不给 schema 默认——默认随模式走，见 pet.ts resolvePetConfig。
       pet: z.object({
-        enabled: z.boolean().default(false),
+        enabled: z.boolean(),
         kind: z.union([z.const("auto"), z.const("dshpet"), z.const("dafeiyu")]).default("auto"),
         baseUrl: z.string().default(""),
         petId: z.string().default("main"),
         surface: z.string().default("any"),
         timeoutMs: z.number().step(1).min(100).max(5000).default(1200),
         speak: z.boolean().default(true),
-        menuLabel: z.string().default("学做菜"),
-        // 桌宠聊天框里的「教我做 X」接到教学引擎（走 dsh-pet 的 memory recall 钩子）。
-        chat: z.boolean().default(true),
+        // 右键「更多」里的入口；"" = 不注册（auto 默认就是 ""）。
+        menuLabel: z.string(),
+        // 桌宠聊天框里的「教我做 X」接到教学引擎（走 dsh-pet 的 memory recall 钩子；auto 默认关）。
+        chat: z.boolean(),
         // 主会话里干活时，桌宠跟着说一句（找菜/排计划/摇菜…），20s 内最多一句。
-        react: z.boolean().default(true),
+        react: z.boolean(),
         // 每隔多少分钟让它提一句库里的菜（0 = 不提）；不配图。
-        nudgeMinutes: z.number().step(1).min(0).max(1440).default(45),
+        nudgeMinutes: z.number().step(1).min(0).max(1440),
+        // auto 模式首次接通时说一句上线问候（落标记文件，只说一次）。
+        greet: z.boolean(),
         actions: z.object({
           start: z.string().default(""),
           step: z.string().default(""),
@@ -98,17 +102,12 @@ export const Config = await (async () => {
           note: z.string().default(""),
         }).default({ start: "", step: "", done: "", note: "" }),
       }).default({
-        enabled: false,
         kind: "auto",
         baseUrl: "",
         petId: "main",
         surface: "any",
         timeoutMs: 1200,
         speak: true,
-        menuLabel: "学做菜",
-        chat: true,
-        react: true,
-        nudgeMinutes: 45,
         actions: { start: "", step: "", done: "", note: "" },
       }),
     });
@@ -950,6 +949,8 @@ function makeContext(config: any) {
   // 桌宠联动最容易卡在「配置表单在哪」：额外允许 dataDir 上一级放一份 pet.json，
   // 文件里的字段覆盖插件配置——不依赖插件管理页也能开。
   const petFile = join(stateDir, "pet.json");
+  // auto 模式首次接通的上线问候只说一次：标记落在状态目录。
+  const petGreetFile = join(stateDir, "pet-greeted");
   const presetsFile = join(dataDir, "presets.json");
   let book: any = null;
   let planner: any = null;
@@ -1020,7 +1021,7 @@ function makeContext(config: any) {
     }
   };
 
-  return { getBook, getPresets, getProfile, getState, getPlanner, save, saveState, savePlan, readPlan, profileFile, stateFile, lessonsFile, petFile, sampleMode };
+  return { getBook, getPresets, getProfile, getState, getPlanner, save, saveState, savePlan, readPlan, profileFile, stateFile, lessonsFile, petFile, petGreetFile, sampleMode };
 }
 
 export function registerTools(ctx: HostContext, config: any = {}, shared: any = null) {
@@ -1805,17 +1806,27 @@ export function registerTools(ctx: HostContext, config: any = {}, shared: any = 
 
   /* ---------------------------------- 互动教学 ---------------------------------- */
 
-  // 配置来源：插件配置（可能没有表单）→ dataDir 上一级的 pet.json（文件覆盖），两层都空 = 关闭。
+  // 配置来源：插件配置（可能没有表单）→ dataDir 上一级的 pet.json（文件覆盖）。
+  // enabled 三态：不写 = auto（同 profile 有 dsh-pet 就开）；行为键的默认随模式走——auto 只开「跟一句」+「碎碎念」。
   const petFromFile = readPetConfigFile(c.petFile);
-  const petConfig = {
+  const petRaw = {
     ...(config.pet ?? {}),
     ...petFromFile,
     actions: { ...(config.pet?.actions ?? {}), ...(petFromFile.actions ?? {}) },
   };
-  const pet = createPetBridge(petConfig, ctx.logger);
-  // 合并后的配置要挂回 c：apply 里没有 config 的默认值，只有 c。
+  const petMode = petModeOf(petRaw.enabled);
+  const petConfig = resolvePetConfig(petRaw, petMode);
+  // auto 模式的门：dsh-pet 在宿主上 provide 的 petApi7340，或 loader 里已加载的 dsh-pet 条目；每次现读，撤走即关。
+  const petGate = createPetGate(typeof ctx.get === "function" ? (n: string) => ctx.get!(n) : undefined, petConfig.kind);
+  // on = 强开（不看门，就是今天的行为）；off = 关；auto = 看门（dsh-pet 在不在），每次现读。
+  const petActive = (): boolean => (petMode === "on" ? true : petMode === "off" ? false : petGate.open());
+  const pet = createPetBridge(petRaw, ctx.logger, petActive);
+  // 解析后的配置挂回 c：apply 里只有 c，没有 config 的默认值。
   c.petConfig = petConfig;
-  c.petEnabled = petConfig.enabled === true;
+  c.petMode = petMode;
+  c.petGate = petGate;
+  c.petActive = petActive;
+  c.petGreeted = existsSync(c.petGreetFile) ? "said" : "none";
   const lessonStore = {
     file: c.lessonsFile,
     recipe: (id: string) => {
@@ -1975,7 +1986,7 @@ export function registerTools(ctx: HostContext, config: any = {}, shared: any = 
   // 主会话里干活时桌宠跟一句（20 秒内最多一句，避免一轮里连播）。
   let lastReactAt = 0;
   const petReact = (text: string | null | undefined): void => {
-    if (!text || c.petEnabled !== true || petConfig.react === false) return;
+    if (!text || c.petActive() !== true || petConfig.react === false) return;
     const now = Date.now();
     if (now - lastReactAt < 20000) return;
     lastReactAt = now;
@@ -2007,56 +2018,83 @@ export function registerTools(ctx: HostContext, config: any = {}, shared: any = 
   };
   // 右键菜单「学做菜」：有正在上的课就播当前这一步；没有就提示去对话里开课。
   c.startPetMenu = () => {
-    const label = String(petConfig.menuLabel || "学做菜");
-    c.petMenu = { label, registered: false };
+    const label = String(petConfig.menuLabel ?? "");
+    // "" = 不注册右键菜单，也就不轮询（auto 模式默认如此）。
+    if (!label) {
+      c.petMenu = null;
+      return () => {};
+    }
+    c.petMenu = { label, registered: false, polling: false };
     let stopped = false;
     let attempts = 0;
     let retryTimer: any = null;
+    let stopPoll: (() => void) | null = null;
+    // 长轮询只在注册成功后启动：没注册就轮询只会每 3 秒收一次 unknown-owner。
+    const startPolling = (): void => {
+      if (stopPoll || stopped) return;
+      stopPoll = pet.pollMenu((clicked: string) => {
+        // 只认自己注册的那一项：`pollMenu` 已经按契约解析过，这里再挡一道名字。
+        if (clicked !== label) return;
+        void (async () => {
+          const lesson = currentLesson(lessonStore as any);
+          if (lesson) {
+            const card = stepCardOf(lesson);
+            await pet.say("step", `${lesson.title} 第 ${lesson.stepIndex + 1} 步：${card.do}`);
+            return;
+          }
+          await pet.say("done", "想学哪道菜？跟我说一句「教我做…」，或者打开菜谱台挑一道。");
+        })();
+      });
+      if (c.petMenu && c.petMenu.label === label) c.petMenu.polling = true;
+    };
     // 注册要重试：本插件的 apply 可能比 dsh-pet 挂载 /dsh-pet-7340 更早，一次 404 就放弃的话
     // 菜单永远不出现（0.10.5 的真机故障）。间隔 1s 起翻倍、封顶 30s，最多 30 次。
     const tryRegister = async (): Promise<void> => {
       if (stopped) return;
       const ok = await pet.registerMenu([label]);
       if (c.petMenu && c.petMenu.label === label) c.petMenu.registered = ok;
-      if (ok || stopped || attempts >= 30) return;
+      if (ok) {
+        startPolling();
+        return;
+      }
+      if (stopped || attempts >= 30) return;
       retryTimer = setTimeout(() => { void tryRegister(); }, Math.min(30000, 1000 * 2 ** Math.min(attempts, 5)));
       retryTimer.unref?.();
       attempts += 1;
     };
     void tryRegister();
-    const stopPoll = pet.pollMenu((clicked: string) => {
-      // 只认自己注册的那一项：`pollMenu` 已经按契约解析过，这里再挡一道名字。
-      if (clicked !== label) return;
-      void (async () => {
-        const lesson = currentLesson(lessonStore as any);
-        if (lesson) {
-          const card = stepCardOf(lesson);
-          await pet.say("step", `${lesson.title} 第 ${lesson.stepIndex + 1} 步：${card.do}`);
-          return;
-        }
-        await pet.say("done", "想学哪道菜？跟我说一句「教我做…」，或者打开菜谱台挑一道。");
-      })();
-    });
     return () => {
       stopped = true;
       if (retryTimer) clearTimeout(retryTimer);
-      stopPoll();
+      stopPoll?.();
     };
   };
   // 诊断：GET /homie/api/pet 看「为什么没连上」。
   c.petStatus = () => ({
-    enabled: c.petEnabled === true,
-    configSource: Object.keys(petFromFile).length ? "pet.json" : "plugin config",
+    // enabled = 实际生效（门开 + 模式不是 off）；mode 才是用户配的那个。
+    enabled: c.petActive() === true,
+    mode: petMode,
+    // 只有「没有 schema 默认」的键出现在插件配置里才算用户显式配过。
+    configSource: Object.keys(petFromFile).length
+      ? "pet.json"
+      : ["enabled", "menuLabel", "chat", "react", "nudgeMinutes", "greet"].some((k) => k in (config.pet ?? {}))
+        ? "plugin config"
+        : "auto",
     petFile: c.petFile,
+    gate: { service: petGate.service(), loader: petGate.loader(), petEntry: petGate.petEntry() },
+    probe: (pet as any).probeInfo ?? null,
+    petIdResolved: (pet as any).petIdResolved ?? petConfig.petId,
+    greeted: c.petGreeted,
     config: {
-      kind: petConfig.kind ?? "auto",
-      petId: petConfig.petId ?? "main",
-      surface: petConfig.surface ?? "any",
-      speak: petConfig.speak !== false,
-      menuLabel: petConfig.menuLabel ?? "学做菜",
-      chat: petConfig.chat !== false,
-      react: petConfig.react !== false,
-      nudgeMinutes: Number(petConfig.nudgeMinutes ?? 45),
+      kind: petConfig.kind,
+      petId: petConfig.petId,
+      surface: petConfig.surface,
+      speak: petConfig.speak,
+      menuLabel: petConfig.menuLabel,
+      chat: petConfig.chat,
+      react: petConfig.react,
+      nudgeMinutes: petConfig.nudgeMinutes,
+      greet: petConfig.greet,
     },
     driver: pet.driver,
     alive: pet.alive,
@@ -2087,6 +2125,9 @@ export function registerTools(ctx: HostContext, config: any = {}, shared: any = 
   });
   const rescueReact = withReact(rescue, () => "累了就先挑一道快手的，别硬撑");
   const cardReact = withReact(showCard, (v) => (v?.found === false ? null : "这桌钉到侧栏了，照着做就行"));
+
+  // 桌宠编排器：apply 里只拿它 sync；门开就起问候/菜单/碎碎念，门关就全停。
+  c.petRuntime = createPetRuntime(ctx, c);
 
   return [ctx.tools.register(searchReact), ctx.tools.register(getReact), ctx.tools.register(show), ctx.tools.register(update), ctx.tools.register(cookLog), ctx.tools.register(planReact), ctx.tools.register(shuffleReact), ctx.tools.register(recommendReact), ctx.tools.register(rescueReact), ctx.tools.register(cardReact), ctx.tools.register(teach)];
 }
@@ -2153,7 +2194,182 @@ export function panelDeps(c: any) {
     shuffle: async (args: any) => cardShuffle(await c.panel.shuffle(args)),
     recommend: async (args: any) => cardRecommend(await c.panel.recommend(args)),
     teach: async (args: any) => c.panel.teach(args),
-    pet: async () => (typeof c.petStatus === "function" ? c.petStatus() : { enabled: false }),
+    pet: async () => (typeof c.petStatus === "function" ? c.petStatus() : { enabled: false, mode: "off" }),
+  };
+}
+
+/**
+ * 桌宠联动的运行时编排：门开（c.petActive()）就起「上线问候 / 右键菜单 / 碎碎念」，门关就全停。
+ * 门是现读的：dsh-pet 可能比本插件晚加载（petApi7340 服务晚到），也可能被撤走——
+ * webServer / petApi7340 两个 inject 回调都只是「再 sync 一次」的触发器，不在里面做一次性判断。
+ */
+function createPetRuntime(ctx: HostContext, c: any) {
+  let started = false;
+  let scope: any = ctx;
+  let greetTimer: ReturnType<typeof setTimeout> | null = null;
+  let greetAttempts = 0;
+  let greeting = false;
+  const stoppers: Array<() => void> = [];
+
+  /** 在当前 scope 里起一个可停的副作用；停的时候复位 started，让 webServer 撤走再来能重启。 */
+  const run = (label: string, setup: () => () => void): void => {
+    const host = typeof scope.effect === "function" ? scope : ctx;
+    host.effect(() => {
+      const stop = setup();
+      stoppers.push(stop);
+      return () => {
+        stop();
+        const i = stoppers.indexOf(stop);
+        if (i >= 0) stoppers.splice(i, 1);
+        if (!stoppers.length) started = false;
+      };
+    }, label);
+  };
+
+  const stopAll = (): void => {
+    for (const stop of stoppers.splice(0)) {
+      try {
+        stop();
+      } catch {
+        // 停不掉就不停了
+      }
+    }
+    if (greetTimer) clearTimeout(greetTimer);
+    greetTimer = null;
+  };
+
+  /** 首次接通说一句上线问候：只在 auto 模式；广播成功才落标记——桌宠窗口没开时不该把唯一一次用掉。 */
+  const greet = async (): Promise<void> => {
+    if (c.petMode !== "auto" || c.petConfig.greet === false) {
+      c.petGreeted = "skipped";
+      return;
+    }
+    if (c.petGreeted === "said" || greeting) return;
+    greeting = true;
+    try {
+      const alive = await c.pet.probe();
+      if (!alive) {
+        // 控制口还没通（桌宠刚起 / origin 刚到）：有限次退避重试，别把唯一一次问候耗在探测上。
+        c.petGreeted = "pending";
+        const waits = [2000, 4000, 8000, 16000];
+        if (greetAttempts < waits.length) {
+          const wait = waits[greetAttempts];
+          greetAttempts += 1;
+          greetTimer = setTimeout(() => {
+            greetTimer = null;
+            void greet();
+          }, wait);
+          greetTimer.unref?.();
+        } else {
+          c.petGreeted = "failed";
+        }
+        return;
+      }
+      const ok = await c.pet.say("done", GREET_LINE);
+      if (!ok) {
+        c.petGreeted = "failed";
+        return;
+      }
+      c.petGreeted = "said";
+      try {
+        mkdirSync(dirname(c.petGreetFile), { recursive: true });
+        writeFileSync(c.petGreetFile, `${new Date().toISOString()} recipe-homie\n`, "utf8");
+      } catch {
+        // 标记写不进去：最多每次启动多问一次
+      }
+    } catch {
+      c.petGreeted = "failed";
+    } finally {
+      greeting = false;
+    }
+  };
+
+  /** 桌宠聊天框 → 教学：dsh-pet 暴露的 memory 钩子。只注册一个 recall，别的都不碰。 */
+  const registerChatHook = (petCtx: any): void => {
+    if (c.petConfig.chat !== true || typeof c.petRecall !== "function") return;
+    const api = petCtx?.petApi7340;
+    const register = api?.memory?.register;
+    if (typeof register !== "function") return;
+    const effect = typeof petCtx.effect === "function" ? petCtx.effect.bind(petCtx) : ctx.effect.bind(ctx);
+    effect(() => {
+      let dispose: any = null;
+      try {
+        dispose = register.call(api.memory, { id: "recipe-homie", recall: (input: any) => c.petRecall(input) });
+      } catch {
+        dispose = null;
+      }
+      c.petChatHook = { registered: Boolean(dispose), id: "recipe-homie" };
+      return () => {
+        try {
+          if (typeof dispose === "function") dispose();
+        } catch {
+          // 卸载失败不影响宿主退出
+        }
+        c.petChatHook = { registered: false, id: "recipe-homie" };
+      };
+    }, "recipe-homie.pet-chat");
+  };
+
+  const sync = (): void => {
+    const want = c.petActive() === true;
+    if (want === started) return;
+    started = want;
+    if (!want) {
+      stopAll();
+      return;
+    }
+    void greet();
+    if (c.petConfig.menuLabel && typeof c.startPetMenu === "function") {
+      run("recipe-homie.pet-menu", () => c.startPetMenu());
+    }
+    const minutes = Number(c.petConfig.nudgeMinutes);
+    if (minutes > 0 && typeof c.petNudge === "function") {
+      // 碎碎念提一句库里的菜（不配图）：只是定时投喂一句气泡，dsh-pet 自己的碎碎念照旧。
+      run("recipe-homie.pet-nudge", () => {
+        const timer = setInterval(() => {
+          try {
+            const line = c.petNudge();
+            if (line) void c.pet?.say("note", line);
+          } catch {
+            // 投喂失败下一轮再说
+          }
+        }, Math.min(1440, minutes) * 60000);
+        timer.unref?.();
+        return () => clearInterval(timer);
+      });
+    }
+  };
+
+  return {
+    sync,
+    /** webServer 就绪：origin 由 apply 的 inject 回调设；菜单/碎碎念改挂到它的 scope 下，撤走即停。 */
+    attach(next: any): void {
+      if (!next || typeof next.effect !== "function") {
+        sync();
+        return;
+      }
+      if (scope !== next) {
+        if (started) {
+          stopAll();
+          started = false;
+        }
+        scope = next;
+      }
+      sync();
+      // 门在 origin 到位前就开了（只靠 loader 开门 / on 模式在 apply 尾起）：那时首探必然没基址，
+      // 问候被推到退避梯上；origin 现在到了，别等那 2 秒，立刻再试一次。
+      if (started && c.petGreeted === "pending") void greet();
+    },
+    /** dsh-pet 的服务到了：auto 模式下这就是开门信号；chat 开着时顺手挂 memory 钩子。 */
+    onService(petCtx: any): void {
+      if (petCtx && typeof petCtx.effect === "function") {
+        if (scope === ctx) scope = petCtx;
+        // 服务撤走时再 sync 一次：门关了就把菜单/碎碎念停掉。
+        petCtx.effect(() => () => { sync(); }, "recipe-homie.pet-service-watch");
+      }
+      registerChatHook(petCtx);
+      sync();
+    },
   };
 }
 
@@ -2162,81 +2378,38 @@ export function apply(ctx: HostContext, config: any = {}) {
   ctx.effect(() => registerTools(ctx, config, c), "recipe-homie.tools()");
   // 面板路由：headless 宿主没有 webServer 时 registerPanelRoutes 自己跳过。
   registerPanelRoutes(ctx, panelDeps(c));
-  // 桌宠：拿到 webServer 的 origin 才能推出 /dsh-pet-7340；随后注册右键菜单并长轮询点击。
-  if (typeof ctx.inject === "function") {
-    try {
-      ctx.inject(["webServer"], (webCtx: any) => {
-        try {
-          const ws = webCtx?.webServer;
-          const origin = typeof ws?.getOrigin === "function" ? ws.getOrigin() : ws?.port ? `http://127.0.0.1:${ws.port}` : "";
-          if (origin) c.pet?.setOrigin(origin);
-        } catch {
-          // 推导不出 origin 时按配置的 baseUrl 走；都没有就不联动。
-        }
-        // 用合并后的配置（可能来自 pet.json）：apply 拿不到 Config 的默认值。
-        if (c.petEnabled !== true || typeof c.startPetMenu !== "function") return;
-        const effect = typeof webCtx?.effect === "function" ? webCtx.effect.bind(webCtx) : ctx.effect.bind(ctx);
-        try {
-          effect(() => c.startPetMenu(), "recipe-homie.pet-menu");
-        } catch {
-          // 菜单注册失败不影响教学
-        }
-      });
-    } catch {
-      // 旧宿主没有 inject：跳过桌宠
-    }
-    // 桌宠对话 → 教学：dsh-pet 暴露的 memory 钩子。只注册一个 recall，别的都不碰；
-    // 它是可选服务，没装 dsh-pet 就永远不会回调（不会拖住宿主加载）。
-    if (c.petEnabled === true && c.petConfig?.chat !== false && typeof c.petRecall === "function") {
+  // 桌宠编排：门开就起、门关就停；webServer / petApi7340 两个 inject 只是「再 sync 一次」的触发器。
+  const petRun = c.petRuntime;
+  if (petRun && c.petMode !== "off") {
+    // 拿到 webServer 的 origin 才能推出 /dsh-pet-7340；菜单/碎碎念也挂在它的 scope 下，撤走即停。
+    if (typeof ctx.inject === "function") {
       try {
-        ctx.inject(["petApi7340"], (petCtx: any) => {
+        ctx.inject(["webServer"], (webCtx: any) => {
           try {
-            const api = petCtx?.petApi7340;
-            const register = api?.memory?.register;
-            if (typeof register !== "function") return;
-            const effect = typeof petCtx.effect === "function" ? petCtx.effect.bind(petCtx) : ctx.effect.bind(ctx);
-            effect(() => {
-              let dispose: any = null;
-              try {
-                dispose = register.call(api.memory, { id: "recipe-homie", recall: (input: any) => c.petRecall(input) });
-              } catch {
-                dispose = null;
-              }
-              c.petChatHook = { registered: Boolean(dispose), id: "recipe-homie" };
-              return () => {
-                try {
-                  if (typeof dispose === "function") dispose();
-                } catch {
-                  // 卸载失败不影响宿主退出
-                }
-                c.petChatHook = { registered: false, id: "recipe-homie" };
-              };
-            }, "recipe-homie.pet-chat");
+            const ws = webCtx?.webServer;
+            const origin = typeof ws?.getOrigin === "function" ? ws.getOrigin() : ws?.port ? `http://127.0.0.1:${ws.port}` : "";
+            if (origin) c.pet?.setOrigin(origin);
           } catch {
-            // 钩子注册失败：教学照常在 DSH 会话里
+            // 推导不出 origin 时按配置的 baseUrl 走；都没有就不联动。
           }
+          petRun.attach(webCtx);
         });
+      } catch {
+        // 旧宿主没有 inject：跳过
+      }
+    }
+    // dsh-pet 的服务：auto 模式下它就是「门」的开门信号；chat 开着时顺手挂 memory 钩子。
+    // 可选服务，没装 dsh-pet 就永远不会回调（不会拖住宿主加载）。
+    if (typeof ctx.inject === "function" && (c.petMode === "auto" || c.petConfig.chat === true)) {
+      try {
+        ctx.inject(["petApi7340"], (petCtx: any) => petRun.onService(petCtx));
       } catch {
         // 旧宿主没有 inject
       }
     }
   }
-  // 碎碎念提一句库里的菜（不配图）：只是定时投喂一句气泡，dsh-pet 自己的碎碎念照旧。
-  const nudgeMinutes = Number(c.petConfig?.nudgeMinutes ?? 0);
-  if (c.petEnabled === true && typeof c.petNudge === "function" && nudgeMinutes > 0) {
-    ctx.effect(() => {
-      const timer = setInterval(() => {
-        try {
-          const line = c.petNudge();
-          if (line) void c.pet?.say("note", line);
-        } catch {
-          // 投喂失败下一轮再说
-        }
-      }, Math.min(1440, nudgeMinutes) * 60000);
-      timer.unref?.();
-      return () => clearInterval(timer);
-    }, "recipe-homie.pet-nudge");
-  }
+  // on 模式 / 只靠 loader 开门 / 没有 inject 的旧宿主：这里起；其余情况等 inject 回调再来 sync。
+  petRun?.sync();
 }
 
 /**
@@ -2254,4 +2427,4 @@ export function createPanelDeps(config: any = {}) {
 }
 
 export { createPanelHandlers, PANEL_PATHS } from "./panel.ts";
-export { createPetChat, matchPetCommand, nudgeLine } from "./pet-chat.ts";
+export { createPetChat, matchPetCommand, nudgeLine, GREET_LINE } from "./pet-chat.ts";
