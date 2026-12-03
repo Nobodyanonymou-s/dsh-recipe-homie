@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync } from "no
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { enrichRecipe } from "./enrich.mjs";
+import { fixCorpus } from "./steps-fix.mjs";
 import { consumedGramsOf } from "./parse.ts";
 import { lookup, parseAmount } from "./ingredients.ts";
 import { splitIngredient, deriveTags } from "./parse.ts";
@@ -741,6 +742,14 @@ if (kcalBad.length || perBad.length) {
   const first = kcalBad[0] ?? perBad[0];
   throw new Error(`营养不变量违规 ${kcalBad.length + perBad.length} 条（kcal 恒等式 ${kcalBad.length} / perServing 一致性 ${perBad.length}）；首条：${first}`);
 }
+
+// ---- 5b. 写盘前修语料整理残留 ----
+// 两类（实测 61 道带 OCR 版面 HTML、12 道「借做法」）：
+//   1. 标注/步骤尾部粘着 `<div align="center">` —— 剥掉；
+//   2. 只写「制作方法与《X》相同」/「鳝鱼出骨方法与《X》相同」—— 展开成被引菜的真实步骤。
+// 与 `tools/fix-steps.mjs` 共用 `src/steps-fix.mjs`，保证「一次修好的数据」和「重建出来的数据」同口径。
+const stepsReport = fixCorpus(final);
+report.stepsFix = stepsReport;
 
 mkdirSync(DATA, { recursive: true });
 writeFileSync(join(DATA, "recipes.processed.jsonl"), final.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");

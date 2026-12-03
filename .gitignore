@@ -1,4 +1,10 @@
 node_modules/
 dist/
+lib/
 data/
 *.tgz
+
+# 本机状态（学做菜课程 / 桌宠配置后门）与缓存
+recipe-homie/lessons.json
+recipe-homie/pet.json
+.npm-cache/

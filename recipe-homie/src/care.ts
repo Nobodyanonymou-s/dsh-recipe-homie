@@ -109,7 +109,10 @@ export function breakfastAdvice(profile: any, goals: Record<string, any> = {}): 
   let extra: string | null = null;
   if (goals.saltTarget != null || active.has("low_salt")) extra = "低盐期间，早餐别配咸菜/酱菜。";
   else if (active.has("kids")) extra = "有小孩的话，早餐加一份水果或奶。";
-  else if (goals.lowFat === true || active.has("fat_loss") || active.has("low_fat")) extra = "减脂期别只喝咖啡，早餐至少加个蛋。";
+  else if (goals.lowFat === true || active.has("fat_loss") || active.has("low_fat")) {
+    // 减脂和少油是两回事：减脂有热量目标，少油只是别太油——别拿减脂的口气说她
+    extra = active.has("fat_loss") ? "减脂期别只喝咖啡，早餐至少加个蛋。" : "少油期早餐也一样：别只喝咖啡，加个蛋更稳。";
+  }
   if (extra) advice.push(extra);
   return { covered: false, advice };
 }

@@ -313,6 +313,25 @@ export class RecipeBook {
   load(): void {
     this.mtime = statSync(this.file).mtimeMs;
     this.recipes = readFileSync(this.file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Recipe);
+    // 0.7.9：数据管线的 deriveTags 只把步骤里出现次数最多的前 2 个手法并进 methods，
+    // 「炸」经常因为只出现一两次被 炒/烧 挤掉；但忌口和少油是按手法判的，漏标就等于漏拦
+    // （实测 1466 道步骤里写了「炸」，其中 505 道没标成炸）。这里按步骤文本与菜名再兜一层：
+    // 「炸锅」是爆香不放油，不算；炸酱也不是油炸。改的是运行时快照，数据管线重算时还要在源头修。
+    for (const r of this.recipes) {
+      const methods = Array.isArray(r.methods) ? r.methods : (r.methods = []);
+      const add = (m: string) => {
+        if (!methods.includes(m)) methods.push(m);
+      };
+      if (/炸(?!锅)/.test((r.steps ?? []).join(" "))) add("炸");
+      const title = r.title ?? "";
+      if (/炸(?!酱)/.test(title) || /锅包|软炸|干炸|酥炸|脆炸/.test(title)) add("炸");
+      if (/拔丝/.test(title)) add("拔丝");
+      // 0.7.10：肉末能现买（绞肉/肉馅），不该并进「猪肉」块肉里——按名字归到 canon「肉末」，
+      // 清单上单独一行；否则买肉时会被一个 800g 的「猪肉」骗过去。
+      for (const ing of r.ingredients ?? []) {
+        if ((ing.canon === "猪肉" || ing.canon === "猪瘦肉") && /肉末|肉馅|绞肉|肉泥/.test(ing.name ?? "")) ing.canon = "肉末";
+      }
+    }
     this.byId = new Map(this.recipes.map((r): [string, Recipe] => [r.id, r]));
 
     // BM25 语料：标题 + 特点 + 食材名

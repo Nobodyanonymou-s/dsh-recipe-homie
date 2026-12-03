@@ -427,22 +427,89 @@ export class Planner {
     const plan: any[] = [];
     const notes = [];
 
-    const pick = (pool: any, filter?: any) => {
-      // 你念叨过的菜优先落位：这是"被听见"最直接的方式
+    // ── 优化目标：食材种类少、花样多（2026-11-23 用户定） ──
+    // 「种类」只数主辅料（调料/粮油/水不算）：已经买过的料再用一次是加分，新材料是减分；
+    // 「花样」按当天技法/口味/菜系算：同一天不重复同一种技法与口味，免得一桌菜一个味。
+    const menuCanons = new Set<string>();
+    const dayTech = new Map<number, Set<string>>();
+    const dayFlavor = new Map<number, Set<string>>();
+    const dayCuisine = new Map<number, Set<string>>();
+    // 肉的「样数」：人少 2–3 样、人多按丰盛/好做放松——全押在猪肉上就不叫花样多了。
+    // 「肉末」在采购上是单独一行（能现买绞肉），但算样数时归到猪肉一家，不然 3 天菜单会
+    // 被算成 4、5 样肉（猪肉+肉末+五花…）；火腿/腊肉/南肉这类腌腊猪肉同理。
+    const PORK_FAMILY = new Set(["肉末", "火腿", "腊肉", "香肠", "叉烧", "南肉", "熟南肉", "咸肉", "风肉", "酱肉", "熏肉", "培根", "猪油"]);
+    const proteinKindOf = (main: string): string => (PORK_FAMILY.has(main) ? "猪肉" : main);
+    const proteinKinds = new Map<string, number>();
+    const proteinCap = people <= 2 ? 3 : opts.occasion === "banquet" ? 6 : 4;
+    const canonsOf = (r: any): Set<string> => {
+      const out = new Set<string>();
+      for (const i of r.ingredients ?? []) {
+        if (!i.canon || i.canon === "水") continue;
+        if (i.cat === "调味" || i.cat === "粮油") continue;
+        out.add(i.canon);
+      }
+      return out;
+    };
+    const track = (r: any, dayIndex: number) => {
+      for (const c of canonsOf(r)) menuCanons.add(c);
+      const main = r.proteinCanon?.[0];
+      if (main) {
+        const kind = proteinKindOf(main);
+        proteinKinds.set(kind, (proteinKinds.get(kind) ?? 0) + 1);
+      }
+      const tech = (r.methods ?? [])[0];
+      const flavor = (r.flavors ?? [])[0];
+      if (tech) (dayTech.get(dayIndex) ?? dayTech.set(dayIndex, new Set()).get(dayIndex)!).add(tech);
+      if (flavor) (dayFlavor.get(dayIndex) ?? dayFlavor.set(dayIndex, new Set()).get(dayIndex)!).add(flavor);
+      if (r.cuisine) (dayCuisine.get(dayIndex) ?? dayCuisine.set(dayIndex, new Set()).get(dayIndex)!).add(r.cuisine);
+    };
+    /** 在基础分上叠「复用加分 / 新材料减分 / 当天花样重复减分 / 肉的样数」。 */
+    const adjustedScore = (item: any, dayIndex: number): number => {
+      const canons = canonsOf(item.r);
+      let reuse = 0;
+      let fresh = 0;
+      for (const c of canons) (menuCanons.has(c) ? reuse++ : fresh++);
+      const tech = (item.r.methods ?? [])[0];
+      const flavor = (item.r.flavors ?? [])[0];
+      const cuisine = item.r.cuisine;
+      const repeatTech = tech && dayTech.get(dayIndex)?.has(tech) ? 1 : 0;
+      const repeatFlavor = flavor && dayFlavor.get(dayIndex)?.has(flavor) ? 1 : 0;
+      const repeatCuisine = cuisine && dayCuisine.get(dayIndex)?.has(cuisine) ? 1 : 0;
+      // 主料（肉/水产）重复次数：同一块肉第三次出现开始明显压分；新的一块肉在没到样数上限时加分，
+      // 超过上限（人少 3 样）时压得重一些——否则 3 天菜单能铺出 4、5 样肉来
+      let proteinTerm = 0;
+      const main = item.r.proteinCanon?.[0];
+      if (main) {
+        const kind = proteinKindOf(main);
+        const n = proteinKinds.get(kind) ?? 0;
+        const kinds = proteinKinds.size;
+        if (n >= 3) proteinTerm -= 3.0;
+        else if (n === 2) proteinTerm -= 1.4;
+        else if (n === 1) proteinTerm -= 0.4;
+        if (n === 0 && kinds === 0) proteinTerm += 0.6;
+        else if (n === 0 && kinds < proteinCap) proteinTerm += 0.9;
+        else if (n === 0 && kinds >= proteinCap) proteinTerm -= 2.2;
+      }
+      return item.score + reuse * 1.2 - fresh * 0.9 - repeatTech * 0.8 - repeatFlavor * 0.5 - repeatCuisine * 0.3 + proteinTerm;
+    };
+
+    const pick = (pool: any, filter?: any, dayIndex = 0) => {
+      const eligible: any[] = [];
       for (const item of pool) {
         if (used.has(item.r.id)) continue;
-        if (!item.isWant) continue;
         if (filter && !filter(item.r)) continue;
-        return item;
+        eligible.push(item);
       }
-      const start = Math.floor(rnd() * Math.max(1, Math.min(pool.length, 60)));
-      for (let i = 0; i < pool.length; i++) {
-        const item = pool[(start + i) % pool.length];
-        if (used.has(item.r.id)) continue;
-        if (filter && !filter(item.r)) continue;
-        return item;
-      }
-      return null;
+      if (!eligible.length) return null;
+      // 你念叨过的菜优先落位：这是"被听见"最直接的方式
+      const want = eligible.find((x: any) => x.isWant);
+      if (want) return want;
+      // 按「复用够多、新鲜料够少、当天花样不撞」重排，再在前几名里随机——保留随机感又不乱铺料
+      const ranked = eligible
+        .map((x: any) => ({ x, s: adjustedScore(x, dayIndex) }))
+        .sort((a: any, b: any) => b.s - a.s)
+        .slice(0, Math.min(6, eligible.length));
+      return ranked[Math.floor(rnd() * ranked.length)]!.x;
     };
 
     const proteinPool = rankWithVariety(pools.protein, vBudget);
@@ -472,13 +539,14 @@ export class Planner {
               // 学菜的晚上：每天头一道主菜优先挑战一道 learn/hard（§3.6）
               let item: any = null;
               if (intent === "learn" && m === 0 && k === 0) {
-                item = pick(proteinPool, (r: any) => r.skill?.tier !== "easy" && proteinOk(r));
+                item = pick(proteinPool, (r: any) => r.skill?.tier !== "easy" && proteinOk(r), d);
               }
-              if (!item) item = pick(proteinPool, proteinOk);
+              if (!item) item = pick(proteinPool, proteinOk, d);
               if (item) {
                 const main = item.r.proteinCanon?.[0];
                 if (main) usedProteinByDay.get(d).add(main);
                 slot.dishes.push({ ...item, role: "protein" });
+                track(item.r, d);
                 used.add(item.r.id);
               }
             } else if (spec.role === "veg") {
@@ -497,22 +565,24 @@ export class Planner {
               let item: any = null;
               for (const kind of kindOrder) {
                 if (later && kind === "leafy") continue; // 第 3 天起不吃绿叶（保鲜规则保留）
-                item = pick(vegPool, (r: any) => vegOk(r) && vegKind(r) === kind && (!needNonFungi || !isFungiBamboo(r)));
+                item = pick(vegPool, (r: any) => vegOk(r) && vegKind(r) === kind && (!needNonFungi || !isFungiBamboo(r)), d);
                 if (item) break;
               }
-              if (!item && later) item = pick(vegPool, (r: any) => vegOk(r) && isSturdyAll(r)); // 大白菜这类「耐放绿叶」放行
-              if (!item) item = pick(vegPool, vegOk); // 兜底：别让素菜位空着
+              if (!item && later) item = pick(vegPool, (r: any) => vegOk(r) && isSturdyAll(r), d); // 大白菜这类「耐放绿叶」放行
+              if (!item) item = pick(vegPool, vegOk, d); // 兜底：别让素菜位空着
               if (item) {
                 const main = item.r.vegCanon?.[0];
                 if (main) dayVegMain.add(main);
                 if (!isFungiBamboo(item.r)) nonFungiVegIds.add(item.r.id);
                 slot.dishes.push({ ...item, role: "veg" });
+                track(item.r, d);
                 used.add(item.r.id);
               }
             } else if (spec.role === "soup") {
-              const item = pick(soupPool);
+              const item = pick(soupPool, undefined, d);
               if (item) {
                 slot.dishes.push({ ...item, role: "soup" });
+                track(item.r, d);
                 used.add(item.r.id);
               }
             }
@@ -527,10 +597,11 @@ export class Planner {
             const fits = (r: any) => (r.perServing?.proteinGrams ?? 0) <= Math.max(15, gap * 1.8) && !slot.dishes.some((x: any) => x.r.id === r.id);
             // W5：先挑无肉的配菜（蒸蛋/豆腐/仿真荤），真没有才轮到混炒——不然减脂期补蛋白
             // 会补出一道五花肉小炒（肉丝炒葱头曾这样挤进 seed 42 的菜单）
-            const add = pick(pools.side, (r: any) => fits(r) && !(r.ingredients ?? []).some((i: any) => MEAT_PARENTS.has(i.parent)))
-              ?? pick(pools.side, fits);
+            const add = pick(pools.side, (r: any) => fits(r) && !(r.ingredients ?? []).some((i: any) => MEAT_PARENTS.has(i.parent)), d)
+              ?? pick(pools.side, fits, d);
             if (add) {
               slot.dishes.push({ ...add, role: "side" });
+              track(add.r, d);
               used.add(add.r.id);
             }
           }
@@ -607,6 +678,17 @@ export class Planner {
       const head = shopping.aligned.slice(0, 6).map((a) => `${a.canon} ${a.from}g→${a.to}g`).join("、");
       const more = shopping.aligned.length > 6 ? ` 等 ${shopping.aligned.length} 项` : "";
       notes.push(`已凑整到可买份量：${head}${more}——清单上是买得到的量，多的留着下次用。`);
+    }
+    // 0.7.5：采购归并——同类食材只买一份，说明并了哪些
+    if (shopping.merged?.length) {
+      const byTarget = new Map();
+      for (const m of shopping.merged) byTarget.set(m.to, [...(byTarget.get(m.to) ?? []), m.from]);
+      const parts = [...byTarget.entries()].map(([to, froms]) => `${froms.join("、")} → ${to}`);
+      notes.push(`采购按「买一次」归并：${parts.join("；")}——同类只买一份，别重复买。`);
+    }
+    // 0.7.7：常备调味只写用量（油盐糖酱油料酒），其他调料按家里情况添
+    if (shopping.staples?.items?.length) {
+      notes.push(`家里常备的油盐糖酱油料酒只记用量（${shopping.staples.items.length} 样），不用专门买；「其他调料」看家里有没有再决定。`);
     }
     // R2c：调料级/饮食限制（低盐等）不拦菜、不换菜——按菜单里实际调料克数给一句减量建议
     const reduction = reductionAdvice(plan, this.c);
@@ -870,6 +952,26 @@ const EGG_ROLLUP = new Set(["蛋清", "蛋黄"]);
 const EGG_TARGET = "鸡蛋";
 const EGG_UNIT_GRAMS = 50;
 
+// 采购归并：买的时候「一样东西一份」。猪肉的不同切法（瘦肉/通脊/前后腿…）并成一条「猪肉」，
+// 上肉或纯瘦肉随你挑；非调味植物油（花生油/菜籽油/豆油/生菜油…）并成「植物油」。
+// 猪油、香油/芝麻油、葱油、鸡油、黄油这类有风味或不同物的不并。
+const PURCHASE_MERGE: Array<[string, string]> = [
+  ["猪瘦肉", "猪肉"], ["猪嫩瘦肉", "猪肉"], ["猪通脊", "猪肉"], ["猪通脊肉", "猪肉"],
+  ["猪后腿肉", "猪肉"], ["猪后腿", "猪肉"], ["猪腿尖肉", "猪肉"], ["猪前肘肉", "猪肉"],
+  ["猪前夹心肉", "猪肉"], ["猪背柳肉", "猪肉"], ["猪元宝心瘦肉", "猪肉"], ["猪腿座尖肉", "猪肉"],
+  ["猪后臀肉", "猪肉"],
+  ["猪大油", "猪油"], ["板油", "猪油"], ["熬化猪油", "猪油"], ["化猪油", "猪油"],
+  ["花生油", "植物油"], ["菜籽油", "植物油"], ["菜子油", "植物油"], ["豆油", "植物油"],
+  ["生菜油", "植物油"], ["茶油", "植物油"], ["橄榄油", "植物油"], ["食用油", "植物油"],
+  ["色拉油", "植物油"], ["素油", "植物油"], ["清油", "植物油"],
+];
+
+/** canon 归并到采购名（没配置的原样返回）。 */
+function purchaseNameOf(canon: string): string {
+  for (const [from, to] of PURCHASE_MERGE) if (from === canon) return to;
+  return canon;
+}
+
 /**
  * W5：采购口径的唯一实现——蛋清/蛋黄先并回鸡蛋，再按 PURCHASE_UNITS 的最小可买份量凑整。
  * buildShopping 与 tools/acceptance.mjs 共用这一份，两边的数永远对得上。
@@ -883,7 +985,9 @@ export function alignPurchaseNeed(need: any) {
       out.set(EGG_TARGET, (out.get(EGG_TARGET) ?? 0) + grams);
       merged.push(canon);
     } else {
-      out.set(canon, (out.get(canon) ?? 0) + grams);
+      const target = purchaseNameOf(canon);
+      out.set(target, (out.get(target) ?? 0) + grams);
+      if (target !== canon) merged.push(canon);
     }
   }
   const aligned = [];
@@ -1002,6 +1106,35 @@ export function buildShopping(plan: any, people: any, pantry = new Map()) {
     items.delete(canon);
   }
 
+  // 采购归并：猪肉的不同切法 → 猪肉，非调味植物油 → 植物油。合并后再扣冰箱/凑整，
+  // 清单上一样只出现一次（买一份就够，别照单买两份）。
+  const merged: Array<{ from: string; to: string }> = [];
+  for (const [from] of PURCHASE_MERGE) {
+    const src = items.get(from);
+    if (!src) continue;
+    const to = purchaseNameOf(from);
+    const dst = items.get(to) ?? {
+      canon: to,
+      cat: src.cat,
+      parent: src.parent,
+      grams: 0,
+      count: 0,
+      unitGrams: src.unitGrams,
+      unitGramsFrom: src.unitGramsFrom,
+      days: new Set(),
+      unknown: false,
+      prep: false,
+    };
+    dst.grams += src.grams;
+    dst.count += src.count;
+    for (const d of src.days) dst.days.add(d);
+    dst.unknown = dst.unknown || src.unknown;
+    dst.prep = dst.prep || src.prep;
+    items.set(to, dst);
+    items.delete(from);
+    merged.push({ from, to });
+  }
+
   // 冰箱里已有：从采购量里扣，扣到 0 为止，并留一句说明
   for (const [canon, have] of pantry) {
     const o = items.get(canon);
@@ -1054,12 +1187,21 @@ export function buildShopping(plan: any, people: any, pantry = new Map()) {
   const PANTRY = new Set(["调味", "油脂", "汤底", "其他"]);
   const SELF_MADE = new Set(["高汤", "芡汤", "水"]);
   const NOT_FOOD = new Set(["非食材辅料"]);
+  // 家里常备的调味料：油盐糖酱油料酒（含味精/醋）——只写用量，不算"要买的东西"；
+  // 其余调料（豆瓣酱/豆豉/花椒/干辣椒/香糟…）单独罗列，人看家里有没有再决定买不买。
+  const STAPLE_SEASONING = new Set([
+    "盐", "酱油", "白糖", "冰糖", "红糖", "料酒", "绍酒", "黄酒", "酒", "白酒", "味精", "醋",
+    "植物油", "花生油", "菜籽油", "菜子油", "豆油", "猪油", "板油", "芝麻油", "香油", "葱油", "鸡油", "黄油", "色拉油", "生菜油", "茶油", "橄榄油", "明油",
+  ]);
+  const isStaple = (o: any) => STAPLE_SEASONING.has(o.canon);
+  const isDryStaple = (o: any) => o.canon === "淀粉"; // 淀粉按粮油干货买，不跟调料混
   const list = [...items.values()].filter((o) => !NOT_FOOD.has(o.canon)).sort((a, b) => b.grams - a.grams);
   const perishable = list.filter((o) => ["蔬菜", "菌菇", "豆制品", "蛋奶"].includes(o.cat));
-  const staples = list.filter((o) => PANTRY.has(o.cat) && !SELF_MADE.has(o.canon));
+  const staples = list.filter((o) => isStaple(o));
+  const otherSeasoning = list.filter((o) => PANTRY.has(o.cat) && !isStaple(o) && !isDryStaple(o) && !SELF_MADE.has(o.canon));
   const selfMade = list.filter((o) => SELF_MADE.has(o.canon));
   const meat = list.filter((o) => ["肉禽", "水产"].includes(o.cat));
-  const dry = list.filter((o) => ["粮油", "干货"].includes(o.cat) && !PANTRY.has(o.cat));
+  const dry = list.filter((o) => (["粮油", "干货"].includes(o.cat) && !PANTRY.has(o.cat) && !isStaple(o)) || isDryStaple(o));
 
   // 蔬菜按用到它的天数分批：第 1–2 天一次，第 3–4 天一次，第 5–7 天一次
   const batchOf = (o: any) => {
@@ -1086,10 +1228,16 @@ export function buildShopping(plan: any, people: any, pantry = new Map()) {
       .sort((a, b) => b.grams - a.grams),
     // W5：不足最小可买份量、被凑整的项（canon/from/to），notes 里统一交代
     aligned,
+    // 0.7.5：采购归并（猪肉切法 → 猪肉、素油 → 植物油），notes 里交代一句
+    merged,
     batches,
     staples: {
-      label: "常备调料（先看家里有没有，没有才买）",
+      label: "家里常备（油盐糖酱油料酒，按下面的用量备，不用专门买）",
       items: staples.map((o) => row(o)),
+    },
+    other: {
+      label: "其他调料（家里没有的再买）",
+      items: otherSeasoning.map((o) => row(o)),
     },
     dry: {
       label: "粮油干货",

@@ -513,6 +513,12 @@ const TRAVERSAL = [
   { label: "show_card", tool: "show_card", args: { title: "今晚这桌", dishes: ["江苏-112"], shopping: [{ group: "一次买", name: "乌参", qty: "1 条", note: "提前泡发" }], notes: ["提前一天泡发"] }, registry: "easy" },
   { label: "show_card·miss", tool: "show_card", args: { dishes: ["不存在-9"] }, registry: "easy" },
   { label: "get·found+记忆", tool: "recipe_get", args: { title: "冰糖元蹄" }, registry: "easy" },
+  { label: "teach·start", tool: "cook_teach", args: { action: "start", recipe_id: "江苏-112" }, registry: "easy" },
+  { label: "teach·next", tool: "cook_teach", args: { action: "next" }, registry: "easy" },
+  { label: "teach·note", tool: "cook_teach", args: { action: "note", text: "有点咸" }, registry: "easy" },
+  { label: "teach·ask", tool: "cook_teach", args: { action: "ask", text: "怎么判断熟了" }, registry: "easy" },
+  { label: "teach·finish", tool: "cook_teach", args: { action: "finish", verdict: "ok" }, registry: "easy" },
+  { label: "teach·status(空)", tool: "cook_teach", args: { action: "status" }, registry: "easy" },
 ];
 
 let traversal = null;
@@ -691,6 +697,10 @@ async function runAll() {
     t.check("render 含「采购清单」", e.text.includes("采购清单"), `前 200 字：${e.text.slice(0, 200)}`);
     checkMeta(t, e);
     t.check("presentationMeta.kind === 'plan'", e.meta?.kind === "plan", `实际 ${safeJson(e.meta?.kind)}`);
+    // 0.7.5：菜单卡要能直接照着做——每道菜带用料与做法，侧栏点开即用
+    const firstDish = e.meta?.menu?.[0]?.meals?.[0]?.dishes?.[0];
+    t.check("菜单卡每道菜带用料数组", Array.isArray(firstDish?.ingredients) && firstDish.ingredients.length > 0, describeValue(firstDish?.ingredients?.length));
+    t.check("菜单卡每道菜带做法数组", Array.isArray(firstDish?.steps) && firstDish.steps.length > 0, describeValue(firstDish?.steps?.length));
     t.note(`${e.meta?.days} 天 · ${e.meta?.menu?.length} 天菜单 · 采购一次买够 ${e.meta?.shopping?.buyOnce?.length} 项`);
   });
 

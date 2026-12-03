@@ -23,6 +23,10 @@ import { loadState, saveState as saveStateFile, openWants, recentCooks, verdicts
 import { estimateMinutes, easyWayOut, portionNote } from "./care.ts";
 import { CANON } from "./lexicon.ts";
 import { lookup } from "./ingredients.ts";
+import { registerPanelRoutes } from "./panel.ts";
+import { startLesson, advanceLesson, noteLesson, finishLesson, currentLesson, coachForStep, renderCoach, rescueFor } from "./teach.ts";
+import { createPetBridge, readPetConfigFile } from "./pet.ts";
+import { createPetChat, nudgeLine } from "./pet-chat.ts";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -33,6 +37,12 @@ import { readFileSync, existsSync, writeFileSync, mkdirSync, statSync } from "no
 interface HostContext {
   effect(setup: () => unknown, label?: string): void;
   tools: { register(tool: RegisteredTool): () => void };
+  /** 可选服务读取：面板路由只在 Web 宿主上挂，headless 没有 webServer 就跳过。 */
+  get?(name: string): unknown;
+  /** 可选日志；桌宠桥只在这里报一次不可达。 */
+  logger?: { warn?(message: string): void };
+  /** 可选注入：桌宠桥要等 webServer 就绪才知道本机 origin。 */
+  inject?(deps: string[], callback: (ctx: any) => void): unknown;
 }
 
 /** render 的产物：[{ type: "text", text }]（契约冻结）。 */
@@ -65,6 +75,42 @@ export const Config = await (async () => {
       dataDir: z.string().default(""),
       profileFile: z.string().default(""),
       limit: z.number().step(1).min(1).max(50).default(8),
+      // 桌宠联动：默认关。推荐 dsh-pet（/dsh-pet-7340），也兼容 dsh-dafeiyu-pet 的 /play。
+      pet: z.object({
+        enabled: z.boolean().default(false),
+        kind: z.union([z.const("auto"), z.const("dshpet"), z.const("dafeiyu")]).default("auto"),
+        baseUrl: z.string().default(""),
+        petId: z.string().default("main"),
+        surface: z.string().default("any"),
+        timeoutMs: z.number().step(1).min(100).max(5000).default(1200),
+        speak: z.boolean().default(true),
+        menuLabel: z.string().default("学做菜"),
+        // 桌宠聊天框里的「教我做 X」接到教学引擎（走 dsh-pet 的 memory recall 钩子）。
+        chat: z.boolean().default(true),
+        // 主会话里干活时，桌宠跟着说一句（找菜/排计划/摇菜…），20s 内最多一句。
+        react: z.boolean().default(true),
+        // 每隔多少分钟让它提一句库里的菜（0 = 不提）；不配图。
+        nudgeMinutes: z.number().step(1).min(0).max(1440).default(45),
+        actions: z.object({
+          start: z.string().default(""),
+          step: z.string().default(""),
+          done: z.string().default(""),
+          note: z.string().default(""),
+        }).default({ start: "", step: "", done: "", note: "" }),
+      }).default({
+        enabled: false,
+        kind: "auto",
+        baseUrl: "",
+        petId: "main",
+        surface: "any",
+        timeoutMs: 1200,
+        speak: true,
+        menuLabel: "学做菜",
+        chat: true,
+        react: true,
+        nudgeMinutes: 45,
+        actions: { start: "", step: "", done: "", note: "" },
+      }),
     });
   } catch {
     return undefined;
@@ -320,6 +366,7 @@ export function formatShopping(s: any): string {
   for (const b of s.batches) block(b.label, b.items, true);
   block(s.dry?.label, s.dry?.items);
   block(s.staples?.label, s.staples?.items);
+  block(s.other?.label, s.other?.items);
   block(s.selfMade?.label, s.selfMade?.items);
   block("蛋奶/豆制品", s.keep);
   lines.push("买回来先分装：肉按每餐一袋冷冻；叶菜两天内吃完，第三天起吃根茎/菌菇。");
@@ -477,7 +524,7 @@ export function cardBoard(v: any) {
   };
 }
 
-export function cardPlan(result: any) {
+export function cardPlan(result: any, recipeOf?: (id: string) => any) {
   return {
     kind: "plan",
     days: result.days,
@@ -491,23 +538,31 @@ export function cardPlan(result: any) {
         name: m.name,
         protein: m.protein,
         kcal: m.kcal,
-        dishes: top(m.dishes, 4).map((x: any) => ({
-          id: x.id,
-          title: x.title,
-          role: x.role,
-          cuisine: x.cuisine,
-          chapter: x.chapter ?? "",
-          minutes: x.minutes ?? null,
-          note: top(x.tableNotes, 2),
-          want: Boolean(x.isWant),
-          recent: x.recentDays ?? null,
-        })),
+        dishes: top(m.dishes, 4).map((x: any) => {
+          // 0.7.5：菜单卡带全「用料 + 做法」——照着侧栏就能开火，不用再回对话里逐道取详情。
+          const r = recipeOf && x.id ? recipeOf(x.id) : null;
+          return {
+            id: x.id,
+            title: x.title,
+            role: x.role,
+            cuisine: x.cuisine,
+            chapter: x.chapter ?? "",
+            minutes: x.minutes ?? null,
+            note: top(x.tableNotes, 2),
+            want: Boolean(x.isWant),
+            recent: x.recentDays ?? null,
+            ingredients: r ? top(r.ingredients, 14).map((i: any) => ({ name: i.name, amount: i.amount || i.qualifier || "" })) : [],
+            steps: r ? top(r.steps, 10).map((s: any) => clip(s, 180)) : [],
+          };
+        }),
       })),
     })),
     shopping: {
       buyOnce: top(result.shopping?.buyOnce?.items, 20).map((i: any) => ({ name: i.name, qty: i.qty })),
       batches: top(result.shopping?.batches, 3).map((b: any) => ({ label: b.label, items: top(b.items, 20).map((i: any) => ({ name: i.name, qty: i.qty, days: top(i.days, 7) })) })),
       staples: top(result.shopping?.staples?.items, 20).map((i: any) => ({ name: i.name, qty: i.qty })),
+      other: top(result.shopping?.other?.items, 20).map((i: any) => ({ name: i.name, qty: i.qty })),
+      dry: top(result.shopping?.dry?.items, 20).map((i: any) => ({ name: i.name, qty: i.qty })),
       selfMade: top(result.shopping?.selfMade?.items, 5).map((i: any) => ({ name: i.name, qty: i.qty })),
       keep: top(result.shopping?.keep, 10).map((i: any) => ({ name: i.name, qty: i.qty })),
     },
@@ -891,6 +946,10 @@ function makeContext(config: any) {
   const stateDir = sampleMode ? join(homedir(), ".dsh", "recipe-homie") : dirname(requested);
   const profileFile = config.profileFile || join(stateDir, "profile.json");
   const stateFile = config.stateFile || join(stateDir, "user-state.json");
+  const lessonsFile = join(stateDir, "lessons.json");
+  // 桌宠联动最容易卡在「配置表单在哪」：额外允许 dataDir 上一级放一份 pet.json，
+  // 文件里的字段覆盖插件配置——不依赖插件管理页也能开。
+  const petFile = join(stateDir, "pet.json");
   const presetsFile = join(dataDir, "presets.json");
   let book: any = null;
   let planner: any = null;
@@ -952,12 +1011,21 @@ function makeContext(config: any) {
       writeFileSync(planFile, JSON.stringify(result, null, 1), "utf8");
     } catch { /* 存不下也不影响回答 */ }
   };
+  /** 面板首屏要「最近一次计划」：直接读回 savePlan 落的那份，不另存状态。 */
+  const readPlan = () => {
+    try {
+      return existsSync(planFile) ? JSON.parse(readFileSync(planFile, "utf8")) : null;
+    } catch {
+      return null;
+    }
+  };
 
-  return { getBook, getPresets, getProfile, getState, getPlanner, save, saveState, savePlan, profileFile, stateFile, sampleMode };
+  return { getBook, getPresets, getProfile, getState, getPlanner, save, saveState, savePlan, readPlan, profileFile, stateFile, lessonsFile, petFile, sampleMode };
 }
 
-export function registerTools(ctx: HostContext, config: any = {}) {
-  const c = makeContext(config);
+export function registerTools(ctx: HostContext, config: any = {}, shared: any = null) {
+  // 面板与工具共用同一个上下文实例：同一份 RecipeBook 缓存、同一份画像 mtime 热载。
+  const c: any = shared ?? makeContext(config);
 
   const search = {
     name: "recipe_search",
@@ -1528,7 +1596,7 @@ export function registerTools(ctx: HostContext, config: any = {}) {
         type: "text",
         text: `${formatMenu(result)}${args.withShopping === false ? "" : `\n\n${formatShopping(result.shopping)}`}`,
       }],
-      (_a, result) => cardPlan(result),
+      (_a, result) => cardPlan(result, (id: string) => c.getBook().get(id)),
     ),
   };
 
@@ -1735,9 +1803,455 @@ export function registerTools(ctx: HostContext, config: any = {}) {
     ),
   };
 
-  return [ctx.tools.register(search), ctx.tools.register(get), ctx.tools.register(show), ctx.tools.register(update), ctx.tools.register(cookLog), ctx.tools.register(plan), ctx.tools.register(shuffle), ctx.tools.register(recommend), ctx.tools.register(rescue), ctx.tools.register(showCard)];
+  /* ---------------------------------- 互动教学 ---------------------------------- */
+
+  // 配置来源：插件配置（可能没有表单）→ dataDir 上一级的 pet.json（文件覆盖），两层都空 = 关闭。
+  const petFromFile = readPetConfigFile(c.petFile);
+  const petConfig = {
+    ...(config.pet ?? {}),
+    ...petFromFile,
+    actions: { ...(config.pet?.actions ?? {}), ...(petFromFile.actions ?? {}) },
+  };
+  const pet = createPetBridge(petConfig, ctx.logger);
+  // 合并后的配置要挂回 c：apply 里没有 config 的默认值，只有 c。
+  c.petConfig = petConfig;
+  c.petEnabled = petConfig.enabled === true;
+  const lessonStore = {
+    file: c.lessonsFile,
+    recipe: (id: string) => {
+      const book = c.getBook();
+      return book.get(id) ?? book.findTitle(id) ?? null;
+    },
+  };
+  const stepCardOf = (lesson: any) => coachForStep(lesson.steps[lesson.stepIndex] ?? "", lesson.stepIndex);
+  const lessonCard = (lesson: any, phase: string, extra: Record<string, any> = {}) => {
+    const card = stepCardOf(lesson);
+    return {
+      kind: "lesson",
+      phase,
+      title: lesson.title,
+      recipeId: lesson.recipeId,
+      stepNo: lesson.stepIndex + 1,
+      total: lesson.steps.length,
+      stepText: lesson.steps[lesson.stepIndex] ?? "",
+      coach: card,
+      ...extra,
+    };
+  };
+  const currentLessonCard = () => {
+    const lesson = currentLesson(lessonStore as any);
+    return lesson ? lessonCard(lesson, "step") : null;
+  };
+
+  const teach = {
+    name: "cook_teach",
+    description: [
+      "互动式学做菜：一次只教一步，给「做 / 为什么 / 怎么判断 / 注意」，并反问用户一句，等用户回话再继续。",
+      "用户说「教我/跟我做/一步一步来/我买了 X 怎么做」时用它。老菜谱步骤很干，它补的是火候、判断标准、常见失败。",
+      "action=start 开课（recipe_id 或菜名，mode=quick 只取前 4 步）；之后一律用 next 推进一步；",
+      "用户说咸了/糊了/没熟用 note；问为什么/怎么判断用 ask；做完用 finish（verdict 记 loved/ok/never）。",
+      "一次只推一步，不要把整道菜一次念完；用户没回话就别 next。",
+    ].join(" "),
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["start", "next", "status", "ask", "note", "finish"] },
+        recipe_id: { type: "string", description: "start 用：菜谱 id，或直接写菜名（模糊匹配）。" },
+        mode: { type: "string", enum: ["beginner", "quick"], description: "beginner 完整教；quick 只取前 4 步。" },
+        text: { type: "string", description: "note：用户原话的反馈；ask：用户具体在问什么。" },
+        verdict: { type: "string", enum: ["loved", "ok", "never"], description: "finish 用：这顿的评价。" },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    async execute(args: any = {}) {
+      const action = String(args.action ?? "status");
+      if (action === "start") {
+        const key = String(args.recipe_id ?? "").trim();
+        if (!key) return { ok: false, text: "先给我一个菜名或菜谱 id，我才知道教哪道。" };
+        const r = startLesson(lessonStore, key, args.mode === "quick" ? "quick" : "beginner");
+        if ("error" in r) return { ok: false, text: r.error };
+        void pet.say("start", `开始学做${r.lesson.title}`);
+        return {
+          ok: true,
+          text: renderCoach(r.lesson, r.card, { prep: true }),
+          card: lessonCard(r.lesson, "start", { prep: r.lesson.prep }),
+        };
+      }
+      if (action === "next") {
+        const r = advanceLesson(lessonStore);
+        if ("error" in r) return { ok: false, text: r.error };
+        if (r.done) {
+          return {
+            ok: true,
+            text: `《${r.lesson.title}》最后一步已经教完。做完就说 finish，我把这顿记下来；有哪儿不对现在说也行。`,
+            card: {
+              kind: "lesson",
+              phase: "done",
+              title: r.lesson.title,
+              recipeId: r.lesson.recipeId,
+              stepNo: r.lesson.steps.length,
+              total: r.lesson.steps.length,
+              stepText: r.lesson.steps.at(-1) ?? "",
+            },
+          };
+        }
+        void pet.say("step", r.card?.do ?? "");
+        return { ok: true, text: renderCoach(r.lesson, r.card!), card: lessonCard(r.lesson, "step") };
+      }
+      if (action === "note") {
+        const text = String(args.text ?? "").trim();
+        if (!text) return { ok: false, text: "跟我说说哪儿不对（咸了/糊了/没熟…），我才好给补救。" };
+        const r = noteLesson(lessonStore as any, text);
+        if ("error" in r) return { ok: false, text: r.error };
+        if (r.advice) void pet.say("note", r.advice);
+        const card = lessonCard(r.lesson, "note", { advice: r.advice });
+        const body = r.advice
+          ? `${r.advice}\n\n${renderCoach(r.lesson, stepCardOf(r.lesson))}`
+          : renderCoach(r.lesson, stepCardOf(r.lesson));
+        return { ok: true, text: body, card };
+      }
+      if (action === "ask") {
+        const lesson = currentLesson(lessonStore as any);
+        if (!lesson) return { ok: false, text: "现在没有正在上的课。想学哪道菜？说菜名，我先搜出来。" };
+        const question = String(args.text ?? "").trim();
+        const advice = question ? rescueFor(question) : null;
+        const card = lessonCard(lesson, "ask", advice ? { advice } : {});
+        return {
+          ok: true,
+          text: advice ? `${advice}\n\n${renderCoach(lesson, stepCardOf(lesson))}` : renderCoach(lesson, stepCardOf(lesson)),
+          card,
+        };
+      }
+      if (action === "finish") {
+        const verdict = args.verdict === "loved" || args.verdict === "never" ? args.verdict : "ok";
+        const r = finishLesson(lessonStore as any, verdict);
+        if ("error" in r) return { ok: false, text: r.error };
+        void pet.say("done", `《${r.lesson.title}》做完了`);
+        return {
+          ok: true,
+          text: `《${r.lesson.title}》这一课收尾：教了 ${r.stepsDone}/${r.total} 步。想记进做饭记录就用 cook_log（这道菜、几个人吃、好不好吃、剩了什么）。`,
+          card: {
+            kind: "lesson",
+            phase: "finished",
+            title: r.lesson.title,
+            recipeId: r.lesson.recipeId,
+            stepNo: r.stepsDone,
+            total: r.total,
+            verdict,
+          },
+        };
+      }
+      // status
+      const lesson = currentLesson(lessonStore as any);
+      if (!lesson) return { ok: false, text: "现在没有正在上的课。想学哪道菜？说菜名，我先搜出来，再开一课。" };
+      return { ok: true, text: renderCoach(lesson, stepCardOf(lesson)), card: currentLessonCard() };
+    },
+    output: output(
+      objectSchema,
+      (_a: any, v: any) => [{ type: "text", text: String(v?.text ?? "") }],
+      (_a: any, v: any) => v?.card ?? null,
+    ),
+  };
+
+  // 面板复用同一份工具执行体（同一口径、同一落盘），不另写一套业务逻辑。
+  c.panel = {
+    search: (args: any) => search.execute(args),
+    recipe: (args: any) => get.execute(args),
+    plan: (args: any) => plan.execute(args),
+    shuffle: (args: any) => shuffle.execute(args),
+    recommend: (args: any) => recommend.execute(args),
+    teach: (args: any) => teach.execute(args),
+  };
+  c.getLesson = () => currentLesson(lessonStore as any);
+  c.pet = pet;
+  // 桌宠对话 → 教学：dsh-pet 要在生成前调用我们的 recall，这里给出入口（apply 里注册进它的钩子）。
+  const petChat = createPetChat({
+    teach: (args: any) => teach.execute(args),
+    current: () => currentLesson(lessonStore as any),
+  });
+  c.petChat = petChat;
+  c.petRecall = (input: any) => petChat.recall(input);
+  // 主会话里干活时桌宠跟一句（20 秒内最多一句，避免一轮里连播）。
+  let lastReactAt = 0;
+  const petReact = (text: string | null | undefined): void => {
+    if (!text || c.petEnabled !== true || petConfig.react === false) return;
+    const now = Date.now();
+    if (now - lastReactAt < 20000) return;
+    lastReactAt = now;
+    void pet.say("note", text);
+  };
+  /** 给工具执行体加一句桌宠反应：只影响「说什么」，返回值原样透传。 */
+  const withReact = (tool: any, line: (value: any, args: any) => string | null) => ({
+    ...tool,
+    async execute(args: any) {
+      const value = await tool.execute(args);
+      try {
+        if (value && value.ok !== false) petReact(line(value, args));
+      } catch {
+        // 桌宠只是点缀，不能影响工具结果
+      }
+      return value;
+    },
+  });
+  // 碎碎念里提一句库里的菜：只回文字、不配图，交给 dsh-pet 自己画气泡。
+  c.petNudge = (): string | null => {
+    const book = c.getBook();
+    const list = (book.recipes ?? []).filter((r: any) => r && r.title && r.chapter !== "甜菜类");
+    if (!list.length) return null;
+    const wants = openWants(c.getState()).map((w: any) => w.title || w.canon).filter(Boolean);
+    const title = wants.length && Math.random() < 0.4
+      ? wants[Math.floor(Math.random() * wants.length)]
+      : list[Math.floor(Math.random() * list.length)].title;
+    return nudgeLine(title);
+  };
+  // 右键菜单「学做菜」：有正在上的课就播当前这一步；没有就提示去对话里开课。
+  c.startPetMenu = () => {
+    const label = String(petConfig.menuLabel || "学做菜");
+    c.petMenu = { label, registered: false };
+    let stopped = false;
+    let attempts = 0;
+    let retryTimer: any = null;
+    // 注册要重试：本插件的 apply 可能比 dsh-pet 挂载 /dsh-pet-7340 更早，一次 404 就放弃的话
+    // 菜单永远不出现（0.10.5 的真机故障）。间隔 1s 起翻倍、封顶 30s，最多 30 次。
+    const tryRegister = async (): Promise<void> => {
+      if (stopped) return;
+      const ok = await pet.registerMenu([label]);
+      if (c.petMenu && c.petMenu.label === label) c.petMenu.registered = ok;
+      if (ok || stopped || attempts >= 30) return;
+      retryTimer = setTimeout(() => { void tryRegister(); }, Math.min(30000, 1000 * 2 ** Math.min(attempts, 5)));
+      retryTimer.unref?.();
+      attempts += 1;
+    };
+    void tryRegister();
+    const stopPoll = pet.pollMenu((clicked: string) => {
+      // 只认自己注册的那一项：`pollMenu` 已经按契约解析过，这里再挡一道名字。
+      if (clicked !== label) return;
+      void (async () => {
+        const lesson = currentLesson(lessonStore as any);
+        if (lesson) {
+          const card = stepCardOf(lesson);
+          await pet.say("step", `${lesson.title} 第 ${lesson.stepIndex + 1} 步：${card.do}`);
+          return;
+        }
+        await pet.say("done", "想学哪道菜？跟我说一句「教我做…」，或者打开菜谱台挑一道。");
+      })();
+    });
+    return () => {
+      stopped = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      stopPoll();
+    };
+  };
+  // 诊断：GET /homie/api/pet 看「为什么没连上」。
+  c.petStatus = () => ({
+    enabled: c.petEnabled === true,
+    configSource: Object.keys(petFromFile).length ? "pet.json" : "plugin config",
+    petFile: c.petFile,
+    config: {
+      kind: petConfig.kind ?? "auto",
+      petId: petConfig.petId ?? "main",
+      surface: petConfig.surface ?? "any",
+      speak: petConfig.speak !== false,
+      menuLabel: petConfig.menuLabel ?? "学做菜",
+      chat: petConfig.chat !== false,
+      react: petConfig.react !== false,
+      nudgeMinutes: Number(petConfig.nudgeMinutes ?? 45),
+    },
+    driver: pet.driver,
+    alive: pet.alive,
+    menu: c.petMenu ?? null,
+    // 桌宠对话 → 教学：registered=true 说明 dsh-pet 的 memory 钩子挂上了；hits 涨 = 真接到指令。
+    chatHook: c.petChatHook ?? null,
+    chat: petChat.stats,
+    // 点了没反应时看这里：polls 在涨、clicks 不涨 = 点击没送达/被吃掉；lastBroadcast.ok=false 看 reason。
+    stats: (pet as any).stats ?? null,
+  });
+
+  // 主会话里干活时桌宠跟一句（只加「说什么」，不参与业务）：同一轮最多一句，20 秒内不重复。
+  const searchReact = withReact(search, (v) => {
+    const n = Array.isArray(v?.hits) ? v.hits.length : 0;
+    if (!n) return null;
+    const first = v?.hits?.[0]?.title;
+    return first ? `找到 ${n} 道，先看「${first}」？` : `找到 ${n} 道`;
+  });
+  const getReact = withReact(get, (v) => (v?.recipe?.title ? `「${v.recipe.title}」的做法我记着呢` : null));
+  const planReact = withReact(plan, (v) => (v?.days ? `${v.days} 天菜单排好了，采购清单在卡片里` : null));
+  const shuffleReact = withReact(shuffle, (v) => {
+    const title = v?.dishes?.[0]?.title;
+    return title ? `摇到「${title}」！` : null;
+  });
+  const recommendReact = withReact(recommend, (v) => {
+    const n = Array.isArray(v?.candidates) ? v.candidates.length : 0;
+    return n ? `给你挑了 ${n} 道，挑一个？` : null;
+  });
+  const rescueReact = withReact(rescue, () => "累了就先挑一道快手的，别硬撑");
+  const cardReact = withReact(showCard, (v) => (v?.found === false ? null : "这桌钉到侧栏了，照着做就行"));
+
+  return [ctx.tools.register(searchReact), ctx.tools.register(getReact), ctx.tools.register(show), ctx.tools.register(update), ctx.tools.register(cookLog), ctx.tools.register(planReact), ctx.tools.register(shuffleReact), ctx.tools.register(recommendReact), ctx.tools.register(rescueReact), ctx.tools.register(cardReact), ctx.tools.register(teach)];
+}
+
+/**
+ * 首屏：面板不用发起一次会话就能知道自己家的画像/库/最近计划。
+ * 只读、无副作用；所有字段都可能缺，客户端按缺省渲染。
+ */
+export function panelBootstrap(c: any) {
+  const profile = c.getProfile();
+  const state = c.getState();
+  const book = c.getBook();
+  const lt = profile.longTerm ?? {};
+  const verdict = verdicts(state);
+  const wants = openWants(state).map((w: any) => w.title || w.canon).filter(Boolean).slice(0, 8);
+  const lastPlan = c.readPlan();
+  return {
+    profile: {
+      people: profile.household?.size ?? null,
+      adults: profile.household?.adults ?? null,
+      children: profile.household?.children ?? null,
+      allergies: (lt.allergies ?? []).map((a: any) => a.allergen || a.target).filter(Boolean),
+      hardDislikes: (lt.dislikes ?? []).filter((d: any) => d.hard).map((d: any) => d.target).filter(Boolean),
+      diet: lt.diet ?? {},
+      kitchen: profile.kitchen ?? {},
+      equipment: (profile.equipment ?? []).slice(0, 8),
+      skills: {
+        confident: (profile.skills?.confident ?? []).slice(0, 8),
+        avoid: (profile.skills?.avoid ?? []).slice(0, 8),
+      },
+      periods: activePeriods(profile).map((p: any) => ({ label: p.label ?? p.id ?? "", note: p.note ?? "" })),
+      updatedAt: profile.updatedAt ?? null,
+    },
+    stats: { libraryTotal: (book.recipes ?? []).length, sampleMode: Boolean(c.sampleMode) },
+    facets: book.facetsOf(),
+    state: {
+      wants,
+      leftovers: leftoversLine(state) || null,
+      verdicts: {
+        never: [...verdict.never].slice(0, 10),
+        loved: [...verdict.loved].slice(0, 10),
+      },
+    },
+    // 最近一次计划直接给卡片 meta，客户端用同一张 PlanCard 渲染（和对话里长得一样）。
+    planCard: lastPlan ? cardPlan(lastPlan, (id: string) => c.getBook().get(id)) : null,
+    lesson: typeof c.getLesson === "function"
+      ? (() => {
+          const lesson = c.getLesson();
+          return lesson ? { id: lesson.id, title: lesson.title, stepNo: lesson.stepIndex + 1, total: lesson.steps.length } : null;
+        })()
+      : null,
+    savedAt: lastPlan?.savedAt ?? lastPlan?.createdAt ?? null,
+  };
+}
+
+/** 面板 deps：检索/详情复用工具 execute（同口径），三类结果都投影成和对话卡片一样的 meta。
+ *  查询函数都是 async（工具 execute 统一返回 Promise），这里必须 await 后再投影。 */
+export function panelDeps(c: any) {
+  return {
+    bootstrap: async () => panelBootstrap(c),
+    search: async (args: any) => c.panel.search(args),
+    recipe: async (args: any) => c.panel.recipe(args),
+    plan: async (args: any) => cardPlan(await c.panel.plan(args), (id: string) => c.getBook().get(id)),
+    shuffle: async (args: any) => cardShuffle(await c.panel.shuffle(args)),
+    recommend: async (args: any) => cardRecommend(await c.panel.recommend(args)),
+    teach: async (args: any) => c.panel.teach(args),
+    pet: async () => (typeof c.petStatus === "function" ? c.petStatus() : { enabled: false }),
+  };
 }
 
 export function apply(ctx: HostContext, config: any = {}) {
-  ctx.effect(() => registerTools(ctx, config), "recipe-homie.tools()");
+  const c: any = makeContext(config);
+  ctx.effect(() => registerTools(ctx, config, c), "recipe-homie.tools()");
+  // 面板路由：headless 宿主没有 webServer 时 registerPanelRoutes 自己跳过。
+  registerPanelRoutes(ctx, panelDeps(c));
+  // 桌宠：拿到 webServer 的 origin 才能推出 /dsh-pet-7340；随后注册右键菜单并长轮询点击。
+  if (typeof ctx.inject === "function") {
+    try {
+      ctx.inject(["webServer"], (webCtx: any) => {
+        try {
+          const ws = webCtx?.webServer;
+          const origin = typeof ws?.getOrigin === "function" ? ws.getOrigin() : ws?.port ? `http://127.0.0.1:${ws.port}` : "";
+          if (origin) c.pet?.setOrigin(origin);
+        } catch {
+          // 推导不出 origin 时按配置的 baseUrl 走；都没有就不联动。
+        }
+        // 用合并后的配置（可能来自 pet.json）：apply 拿不到 Config 的默认值。
+        if (c.petEnabled !== true || typeof c.startPetMenu !== "function") return;
+        const effect = typeof webCtx?.effect === "function" ? webCtx.effect.bind(webCtx) : ctx.effect.bind(ctx);
+        try {
+          effect(() => c.startPetMenu(), "recipe-homie.pet-menu");
+        } catch {
+          // 菜单注册失败不影响教学
+        }
+      });
+    } catch {
+      // 旧宿主没有 inject：跳过桌宠
+    }
+    // 桌宠对话 → 教学：dsh-pet 暴露的 memory 钩子。只注册一个 recall，别的都不碰；
+    // 它是可选服务，没装 dsh-pet 就永远不会回调（不会拖住宿主加载）。
+    if (c.petEnabled === true && c.petConfig?.chat !== false && typeof c.petRecall === "function") {
+      try {
+        ctx.inject(["petApi7340"], (petCtx: any) => {
+          try {
+            const api = petCtx?.petApi7340;
+            const register = api?.memory?.register;
+            if (typeof register !== "function") return;
+            const effect = typeof petCtx.effect === "function" ? petCtx.effect.bind(petCtx) : ctx.effect.bind(ctx);
+            effect(() => {
+              let dispose: any = null;
+              try {
+                dispose = register.call(api.memory, { id: "recipe-homie", recall: (input: any) => c.petRecall(input) });
+              } catch {
+                dispose = null;
+              }
+              c.petChatHook = { registered: Boolean(dispose), id: "recipe-homie" };
+              return () => {
+                try {
+                  if (typeof dispose === "function") dispose();
+                } catch {
+                  // 卸载失败不影响宿主退出
+                }
+                c.petChatHook = { registered: false, id: "recipe-homie" };
+              };
+            }, "recipe-homie.pet-chat");
+          } catch {
+            // 钩子注册失败：教学照常在 DSH 会话里
+          }
+        });
+      } catch {
+        // 旧宿主没有 inject
+      }
+    }
+  }
+  // 碎碎念提一句库里的菜（不配图）：只是定时投喂一句气泡，dsh-pet 自己的碎碎念照旧。
+  const nudgeMinutes = Number(c.petConfig?.nudgeMinutes ?? 0);
+  if (c.petEnabled === true && typeof c.petNudge === "function" && nudgeMinutes > 0) {
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        try {
+          const line = c.petNudge();
+          if (line) void c.pet?.say("note", line);
+        } catch {
+          // 投喂失败下一轮再说
+        }
+      }, Math.min(1440, nudgeMinutes) * 60000);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    }, "recipe-homie.pet-nudge");
+  }
 }
+
+/**
+ * 不装 DSH 也能用的面板服务：给离线 dev server / 冒烟用。
+ * 返回同一个 makeContext 上下文上的 deps（工具 execute 已挂到 c.panel）。
+ */
+export function createPanelDeps(config: any = {}) {
+  const c = makeContext(config);
+  const fake: any = {
+    effect(setup: () => unknown) { setup(); },
+    tools: { register: () => () => {} },
+  };
+  registerTools(fake, config, c);
+  return panelDeps(c);
+}
+
+export { createPanelHandlers, PANEL_PATHS } from "./panel.ts";
+export { createPetChat, matchPetCommand, nudgeLine } from "./pet-chat.ts";
